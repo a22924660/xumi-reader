@@ -174,8 +174,10 @@ enum ChapterSplitter {
 
     private static let num = "[0-9０-９]+|[零〇○一二三四五六七八九十百千萬万两兩壹貳贰參叁肆伍陸陆柒捌玖拾佰仟廿卅卌壱弐]+"
     private static let deco = "[\\s　★☆◆◇■□●○※§¶#\\*=\\-—·~～]*"
-    private static let openBracket = "[【〔\\[《〈「『\\(（\\u{3016}]"
-    private static let closeBracket = "[】〕\\]》〉」』\\)）\\u{3017}]"
+    // 注意：ICU regex 不支援 \u{XXXX} 語法（會讓 NSRegularExpression 初始化失敗變 nil，
+    // 嚴格/寬鬆/數字 regex 全滅），必須用實字。v1.2.2 前分章失敗主因即此。
+    private static let openBracket = "[【〔\\[《〈「『\\(（〖]"
+    private static let closeBracket = "[】〕\\]》〉」』\\)）〗]"
     private static let engNum = "(?i:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)"
 
     private static let roman = "(?i:X{0,3}(?:IX|IV|V?I{0,3})|L?X{0,3}(?:IX|IV|V?I{0,3}))"
@@ -216,7 +218,7 @@ enum ChapterSplitter {
 
     private static let numOnlyRegex: NSRegularExpression? = {
         let pattern = "^" + deco + "(?:" + openBracket + "\\s*)?(?:(?i:no)\\.?\\s*)?"
-            + "([0-9０-９]{1,4})(?:\\s*[話话])?\\s*[\\.、．:]?\\s*(?:" + closeBracket + ")?$"
+            + "([0-9０-９]{1,4})[\\s　]*(?:[話话])?[\\s　]*[\\.、．:]?[\\s　]*(?:" + closeBracket + ")?$"
         return try? NSRegularExpression(pattern: pattern)
     }()
 
@@ -238,13 +240,13 @@ enum ChapterSplitter {
 
     // 「1、標題」「1.標題」同行（1 位數也可；標題首字不可為數字，擋 1.5 小數）
     private static let numDotTitleRegex: NSRegularExpression? = {
-        let pattern = "^" + deco + "([0-9０-９]{1,4})[、.．]\\s*([^0-9０-９\\s].*)$"
+        let pattern = "^" + deco + "([0-9０-９]{1,4})[\\s　]*[、.．][\\s　]*([^0-9０-９\\s　].*)$"
         return try? NSRegularExpression(pattern: pattern)
     }()
 
     // 「一、」「二、標題」中文數字頓號
     private static let cnNumRegex: NSRegularExpression? = {
-        let pattern = "^" + deco + "([一二三四五六七八九十百]{1,6})、\\s*(\\S.*)?$"
+        let pattern = "^" + deco + "([一二三四五六七八九十百]{1,6})[\\s　]*、[\\s　]*(\\S.*)?$"
         return try? NSRegularExpression(pattern: pattern)
     }()
 
@@ -262,9 +264,14 @@ enum ChapterSplitter {
     private static let multiSpaceRegex = try? NSRegularExpression(pattern: "\\s+")
 
     static func split(_ text: String) -> [Chapter] {
+        splitWithDiagnostic(text).chapters
+    }
+
+    static func splitWithDiagnostic(_ text: String) -> (chapters: [Chapter], diagnostic: String) {
         guard !text.isEmpty else {
-            DiagLog.log("[分章] 總行數=0 嚴格=0 寬鬆=0 數字候選=0 序列=[] 最終章數=1（空文字）")
-            return [Chapter(index: 0, title: "全文", start: 0)]
+            let diag = "[分章] 總行數=0 嚴格=0 寬鬆=0 數字候選=0 序列=[] 最終章數=1（空文字）"
+            DiagLog.log(diag)
+            return ([Chapter(index: 0, title: "全文", start: 0)], diag)
         }
 
         let rawLines = text.split(separator: "\n", omittingEmptySubsequences: false)
@@ -274,7 +281,11 @@ enum ChapterSplitter {
         offsets.reserveCapacity(rawLines.count)
         var offset = 0
         for line in rawLines {
-            lines.append(line.trimmingCharacters(in: .whitespacesAndNewlines))
+            // 統一 strip 行尾 \r、行首尾空白（含全形空格）與零寬字元再判斷
+            lines.append(line.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "\u{200B}", with: "")
+                .replacingOccurrences(of: "\u{FEFF}", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines))
             offsets.append(offset)
             offset += line.count + 1
         }
@@ -282,20 +293,32 @@ enum ChapterSplitter {
         // 序號小節兩階段（純數字 1. / 1、/ （1）/ 一、/ 序號+標題 0001 重生 / 層級 1-1 初遇）：
         // 全書 >=3 個、大致遞增、且候選間隔夠大（擋正文條列）才啟用
         var numeric: [(line: Int, value: Int, title: String?)] = []
-        for (i, t) in lines.enumerated() where !t.isEmpty && t.count <= 40 {
+        // 兜底候選：允許「1、正文長句。」同行（行長放寬、結尾標點不拒），僅在章節 <3 時用
+        var fallbackNumeric: [(line: Int, value: Int, title: String?)] = []
+        for (i, t) in lines.enumerated() where !t.isEmpty && t.count <= 300 {
             guard let first = t.first, "0123456789０１２３４５６７８９【〔[《〈「『(（〖#§一二三四五六七八九十".contains(first) else { continue }
-            if t.count <= 12, let v = numericValue(t) {
-                numeric.append((i, v, nil))
-            } else if let v = parenNumValue(t) {
-                numeric.append((i, v, hasTitleSuffix(t) ? t : nil))
-            } else if let v = cnNumValue(t) {
-                numeric.append((i, v, hasTitleSuffix(t) ? t : nil))
-            } else if let v = hierValue(t) {
-                numeric.append((i, v, t))
-            } else if let v = numTitleValue(t) {
-                numeric.append((i, v, t))
-            } else if let v = numDotTitleValue(t) {
-                numeric.append((i, v, t))
+            if t.count <= 40 {
+                if t.count <= 12, let v = numericValue(t) {
+                    numeric.append((i, v, nil)); fallbackNumeric.append((i, v, nil)); continue
+                } else if let v = parenNumValue(t) {
+                    let item = (line: i, value: v, title: hasTitleSuffix(t) ? t : nil)
+                    numeric.append(item); fallbackNumeric.append(item); continue
+                } else if let v = cnNumValue(t) {
+                    let item = (line: i, value: v, title: hasTitleSuffix(t) ? t : nil)
+                    numeric.append(item); fallbackNumeric.append(item); continue
+                } else if let v = hierValue(t) {
+                    numeric.append((i, v, t)); fallbackNumeric.append((i, v, t)); continue
+                } else if let v = numTitleValue(t) {
+                    numeric.append((i, v, t)); fallbackNumeric.append((i, v, t)); continue
+                } else if let v = numDotTitleValue(t) {
+                    numeric.append((i, v, t)); fallbackNumeric.append((i, v, t)); continue
+                }
+            }
+            // 長行/句號結尾的「1、……」只進兜底候選，標題顯示「第 N 節」
+            if let v = numDotTitleValue(t, allowEndingPunctuation: true) {
+                fallbackNumeric.append((i, v, nil))
+            } else if let v = cnNumValue(t, allowEndingPunctuation: true) {
+                fallbackNumeric.append((i, v, nil))
             }
         }
 
@@ -341,24 +364,46 @@ enum ChapterSplitter {
             found = looseFound
         }
 
-        // 兜底：嚴格+寬鬆都找不到任何章節時，數字小節放寬（>=2、大致遞增、間隔>=2 行）
+        // 兜底：嚴格+寬鬆章節 <3 時（舊版只在 0 章時，書有簡介/序章就會擋掉小節），
+        // 數字小節放寬：先抽單調遞增子序列（擋章內條列重複/倒退混入），
+        // >=2 且間隔>=2 行比例過半，或只有 1 個且全書零章節，都收並與既有章節合併。
         var usedFallback = false
-        if found.isEmpty && numeric.count >= 2 && sequenceOK(numeric, minGap: 2, ratio: 0.5) {
-            found = numeric.map {
-                (title: $0.title.map(cleanTitle) ?? "第 \($0.value) 節", start: offsets[$0.line])
+        if found.count < 3 && !fallbackNumeric.isEmpty {
+            var cleaned: [(line: Int, value: Int, title: String?)] = []
+            for item in fallbackNumeric {
+                if let last = cleaned.last, item.value <= last.value { continue }
+                cleaned.append(item)
             }
-            usedFallback = true
+            let accept = (cleaned.count >= 2 && sequenceOK(cleaned, minGap: 2, ratio: 0.5))
+                || (cleaned.count == 1 && found.isEmpty)
+            if accept {
+                let existingStarts = Set(found.map { $0.start })
+                var merged = found
+                for item in cleaned where !existingStarts.contains(offsets[item.line]) {
+                    let title = item.title.flatMap { $0.count <= 30 ? cleanTitle($0) : nil }
+                        ?? "第 \(item.value) 節"
+                    merged.append((title: title, start: offsets[item.line]))
+                }
+                merged.sort { $0.start < $1.start }
+                if merged.count > found.count {
+                    found = merged
+                    usedFallback = true
+                }
+            }
         }
 
-        let seq = numeric.prefix(20).map { String($0.value) }.joined(separator: ",")
-        func logSplit(finalCount: Int) {
-            DiagLog.log("[分章] 總行數=\(lines.count) 嚴格=\(strictFound.count) 寬鬆=\(looseFound.count) "
-                + "數字候選=\(numeric.count) 序列=[\(seq)] 兜底=\(usedFallback ? "是" : "否") 最終章數=\(finalCount)")
+        let seq = fallbackNumeric.prefix(20).map { String($0.value) }.joined(separator: ",")
+        let regexStatus = "嚴格regex=\(strictRegex == nil ? "nil!" : "ok") 寬鬆regex=\(looseRegex == nil ? "nil!" : "ok")"
+        func makeDiag(finalCount: Int) -> String {
+            "[分章] 總行數=\(lines.count) 嚴格=\(strictFound.count) 寬鬆=\(looseFound.count) "
+                + "數字候選=\(fallbackNumeric.count) 序列=[\(seq)] 兜底=\(usedFallback ? "是" : "否") "
+                + "\(regexStatus) 最終章數=\(finalCount)"
         }
 
         guard !found.isEmpty else {
-            logSplit(finalCount: 1)
-            return [Chapter(index: 0, title: "全文", start: 0)]
+            let diag = makeDiag(finalCount: 1)
+            DiagLog.log(diag)
+            return ([Chapter(index: 0, title: "全文", start: 0)], diag)
         }
 
         var chapters: [Chapter] = []
@@ -371,8 +416,9 @@ enum ChapterSplitter {
         for item in found {
             chapters.append(Chapter(index: chapters.count, title: item.title, start: item.start))
         }
-        logSplit(finalCount: chapters.count)
-        return chapters
+        let diag = makeDiag(finalCount: chapters.count)
+        DiagLog.log(diag)
+        return (chapters, diag)
     }
 
     private static func fullMatch(_ re: NSRegularExpression?, _ s: String) -> Bool {
@@ -436,7 +482,7 @@ enum ChapterSplitter {
         guard s.contains("第") || s.range(of: "chapter|episode|book|volume",
               options: [.regularExpression, .caseInsensitive]) != nil else { return false }
         if let first = s.first, "“「『\"'".contains(first) { return false }
-        if s.contains("？") || s.contains("?") { return false }
+        // 標題可「？！…」結尾（如第一章 许然？）；正文誤判靠核心+行長+對話首字擋，不靠標點
         guard let re = looseRegex else { return false }
         let range = NSRange(s.startIndex..<s.endIndex, in: s)
         return re.firstMatch(in: s, options: [], range: range) != nil
@@ -462,13 +508,13 @@ enum ChapterSplitter {
         return groupValue(parenNumRegex, s, 1)
     }
 
-    private static func numDotTitleValue(_ s: String) -> Int? {
-        if let last = s.last, "。！？!?".contains(last) { return nil }
+    private static func numDotTitleValue(_ s: String, allowEndingPunctuation: Bool = false) -> Int? {
+        if !allowEndingPunctuation, let last = s.last, "。！？!?".contains(last) { return nil }
         return groupValue(numDotTitleRegex, s, 1)
     }
 
-    private static func cnNumValue(_ s: String) -> Int? {
-        if let last = s.last, "。！？!?".contains(last) { return nil }
+    private static func cnNumValue(_ s: String, allowEndingPunctuation: Bool = false) -> Int? {
+        if !allowEndingPunctuation, let last = s.last, "。！？!?".contains(last) { return nil }
         guard let re = cnNumRegex else { return nil }
         let range = NSRange(s.startIndex..<s.endIndex, in: s)
         guard let m = re.firstMatch(in: s, options: [], range: range),

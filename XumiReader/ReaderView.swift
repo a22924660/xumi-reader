@@ -15,6 +15,7 @@ struct ReaderView: View {
 
     @StateObject private var speech = SpeechManager()
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var isLoading = true
     @State private var loadError: String?
@@ -47,6 +48,14 @@ struct ReaderView: View {
     @State private var chapterParagraphs: [String] = []
     @State private var displayPageText: String = ""
     @State private var pageTextCache: [String: String] = [:]
+    @State private var splitDiagnostic: String = ""
+    // 閱讀記憶：捲動段落追蹤與還原
+    @State private var visibleParagraphs: Set<Int> = []
+    @State private var currentParagraphIndex = 0
+    @State private var restoreParagraphIndex: Int?
+    @State private var restoreChapterIndex: Int?
+    @State private var isRestoringScroll = false
+    @State private var lastProgressSave = Date.distantPast
 
     // MARK: - 衍生資料
 
@@ -111,6 +120,11 @@ struct ReaderView: View {
         .foregroundColor(theme.fg)
         .onAppear { start() }
         .onDisappear { finish() }
+        .onChange(of: scenePhase) { phase in
+            if phase == .background || phase == .inactive {
+                persistProgress(force: true)
+            }
+        }
         .onChange(of: settings.convertTraditional) { _ in
             convertedCache.removeAll()
             pageTextCache.removeAll()
@@ -164,7 +178,12 @@ struct ReaderView: View {
         let book = self.book
         let store = self.store
         let convert = settings.convertTraditional
-        let savedOffset = book.charOffset
+        // 用書庫最新紀錄（傳入的 book 是快照，進度可能已更新）
+        let live = store.books.first(where: { $0.id == book.id }) ?? book
+        let savedOffset = live.charOffset
+        let savedChapter = live.lastChapterIndex
+        let savedParagraph = live.scrollParagraphIndex
+        let savedRatio = live.chapterRatio
         let loadStart = DispatchTime.now()
 
         // 讀檔/分章/Array/簡轉繁全部背景執行，主執行緒只顯示 loading 與最後賦值
@@ -197,10 +216,12 @@ struct ReaderView: View {
 
             let tSplit = DispatchTime.now()
             let array = Array(raw)
-            var split = ChapterSplitter.split(raw)
+            let splitResult = ChapterSplitter.splitWithDiagnostic(raw)
+            var split = splitResult.chapters
             if split.isEmpty {
                 split = [Chapter(index: 0, title: "全文", start: 0)]
             }
+            let diagnostic = splitResult.diagnostic
             let splitMs = ms(tSplit)
 
             // 起始章定位（背景二分搜尋，不碰 @State）
@@ -216,6 +237,9 @@ struct ReaderView: View {
                 } else {
                     hi = mid - 1
                 }
+            }
+            if savedOffset == 0, let savedChapter, split.indices.contains(savedChapter) {
+                index = savedChapter
             }
             let boundsStart = max(0, min(array.count, split[index].start))
             let boundsEnd = max(boundsStart,
@@ -234,8 +258,30 @@ struct ReaderView: View {
                 guard self.loadToken == token else { return }
                 self.chars = array
                 self.chapters = split
+                self.splitDiagnostic = diagnostic
                 self.chapterIndex = index
                 self.currentOffset = start
+                // 還原章內位置：同章用存的段落，否則用比例/offset 估
+                var restorePara: Int? = nil
+                if paragraphs.count > 1 {
+                    if savedChapter == index, let savedParagraph, savedParagraph > 0 {
+                        restorePara = min(savedParagraph, paragraphs.count - 1)
+                    } else if let savedRatio, savedRatio > 0.01 {
+                        restorePara = min(paragraphs.count - 1,
+                                           Int(savedRatio * Double(paragraphs.count - 1)))
+                    } else if start > boundsStart, boundsEnd > boundsStart {
+                        let ratio = Double(start - boundsStart) / Double(boundsEnd - boundsStart)
+                        if ratio > 0.01 {
+                            restorePara = min(paragraphs.count - 1,
+                                               Int(ratio * Double(paragraphs.count - 1)))
+                        }
+                    }
+                }
+                self.restoreParagraphIndex = restorePara
+                self.restoreChapterIndex = restorePara == nil ? nil : index
+                self.currentParagraphIndex = restorePara ?? 0
+                DiagLog.log("[進度] 還原 \(book.title) 章=\(index + 1)/\(split.count) "
+                    + "段落=\(restorePara ?? 0)/\(paragraphs.count) offset=\(start)")
                 self.chapterText = displayChapter
                 self.chapterParagraphs = paragraphs
                 if convert { self.convertedCache[index] = displayChapter }
@@ -323,14 +369,38 @@ struct ReaderView: View {
         }
     }
 
+    /// 目前位置（捲動模式以可見段落推算 offset，翻頁模式用 currentOffset）
+    private func progressSnapshot() -> (offset: Int, paragraph: Int, ratio: Double) {
+        let bounds = chapterBounds(chapterIndex)
+        if !isPaged, chapterParagraphs.count > 1 {
+            let para = min(max(currentParagraphIndex, 0), chapterParagraphs.count - 1)
+            let ratio = Double(para) / Double(chapterParagraphs.count - 1)
+            let offset = bounds.0 + Int(ratio * Double(max(0, bounds.1 - bounds.0)))
+            return (offset, para, ratio)
+        }
+        let length = max(1, bounds.1 - bounds.0)
+        let ratio = Double(max(0, currentOffset - bounds.0)) / Double(length)
+        return (currentOffset, currentParagraphIndex, min(max(ratio, 0), 1))
+    }
+
+    private func persistProgress(force: Bool) {
+        guard !chars.isEmpty, chapters.indices.contains(chapterIndex) else { return }
+        let snap = progressSnapshot()
+        currentOffset = snap.offset
+        store.updateProgress(bookID: book.id, charOffset: snap.offset,
+                             chapterIndex: chapterIndex,
+                             chapterTitle: chapterTitle(at: chapterIndex),
+                             totalChapters: chapters.count,
+                             paragraphIndex: snap.paragraph,
+                             chapterRatio: snap.ratio,
+                             force: force)
+    }
+
     private func finish() {
+        persistProgress(force: true)
         loadToken = UUID()
         speech.onProgress = nil
         speech.stop()
-        if !chars.isEmpty {
-            store.updateProgress(bookID: book.id, charOffset: currentOffset)
-            store.saveNow()
-        }
         DiagLog.log("ReaderView 離開：\(book.title)，offset \(currentOffset)")
     }
 
@@ -384,6 +454,12 @@ struct ReaderView: View {
     private func gotoChapter(_ index: Int, offset: Int?) {
         guard chapters.indices.contains(index) else { return }
         chapterIndex = index
+        visibleParagraphs.removeAll()
+        currentParagraphIndex = 0
+        if restoreChapterIndex != index {
+            restoreParagraphIndex = nil
+            restoreChapterIndex = nil
+        }
         let bounds = chapterBounds(index)
         refreshChapterDisplay()
 
@@ -394,7 +470,7 @@ struct ReaderView: View {
         if isPaged {
             rebuildPages(keepOffset: target)
         }
-        store.updateProgress(bookID: book.id, charOffset: currentOffset)
+        persistProgress(force: false)
         DiagLog.log("ReaderView 切章 #\(index) \(chapterTitle(at: index)) offset=\(currentOffset)")
     }
 
@@ -411,42 +487,82 @@ struct ReaderView: View {
     // MARK: - 捲動模式
 
     private var scrollModeView: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 14) {
-                ForEach(Array(chapterParagraphs.enumerated()), id: \.offset) { _, paragraph in
-                    Text(paragraph)
-                        .font(.system(size: fontSizeValue))
-                        .lineSpacing(lineSpacingValue)
-                        .foregroundColor(theme.fg)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, marginValue)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                showToolbar.toggle()
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    ForEach(Array(chapterParagraphs.enumerated()), id: \.offset) { paraIndex, paragraph in
+                        Text(paragraph)
+                            .id(paraIndex)
+                            .font(.system(size: fontSizeValue))
+                            .lineSpacing(lineSpacingValue)
+                            .foregroundColor(theme.fg)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, marginValue)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    showToolbar.toggle()
+                                }
                             }
-                        }
-                }
+                            .onAppear { paragraphAppeared(paraIndex) }
+                            .onDisappear { visibleParagraphs.remove(paraIndex) }
+                    }
 
-                HStack(spacing: 12) {
-                    if chapterIndex > 0 {
-                        chapterButton("上一章") { goPrevChapter() }
+                    HStack(spacing: 12) {
+                        if chapterIndex > 0 {
+                            chapterButton("上一章") { goPrevChapter() }
+                        }
+                        if chapterIndex + 1 < chapters.count {
+                            chapterButton("下一章") { goNextChapter() }
+                        } else {
+                            Text("已到書末")
+                                .font(.system(size: 13))
+                                .foregroundColor(theme.fg.opacity(0.6))
+                        }
                     }
-                    if chapterIndex + 1 < chapters.count {
-                        chapterButton("下一章") { goNextChapter() }
-                    } else {
-                        Text("已到書末")
-                            .font(.system(size: 13))
-                            .foregroundColor(theme.fg.opacity(0.6))
-                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, marginValue)
+                    .padding(.bottom, showToolbar ? 96 : 40)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, marginValue)
-                .padding(.bottom, showToolbar ? 96 : 40)
+                .padding(.top, showToolbar ? 64 : 24)
             }
-            .padding(.top, showToolbar ? 64 : 24)
+            .onAppear { restoreScroll(proxy) }
         }
         .id("scroll-\(chapterIndex)")
+    }
+
+    private func restoreScroll(_ proxy: ScrollViewProxy) {
+        guard restoreChapterIndex == chapterIndex,
+              let target = restoreParagraphIndex, target > 0,
+              chapterParagraphs.indices.contains(target) else { return }
+        isRestoringScroll = true
+        currentParagraphIndex = target
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            proxy.scrollTo(target, anchor: .top)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            proxy.scrollTo(target, anchor: .top)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+            self.isRestoringScroll = false
+            self.restoreParagraphIndex = nil
+            self.restoreChapterIndex = nil
+            DiagLog.log("[進度] 捲動還原完成 段落=\(target)")
+        }
+    }
+
+    private func paragraphAppeared(_ paraIndex: Int) {
+        visibleParagraphs.insert(paraIndex)
+        guard !isRestoringScroll, !isLoading else { return }
+        guard let top = visibleParagraphs.min() else { return }
+        if top != currentParagraphIndex {
+            currentParagraphIndex = top
+        }
+        // 節流：最多每 1.5 秒寫一次進度（store 內再節流寫檔）
+        let now = Date()
+        guard now.timeIntervalSince(lastProgressSave) >= 1.5 else { return }
+        lastProgressSave = now
+        persistProgress(force: false)
     }
 
     private func chapterButton(_ title: String, action: @escaping () -> Void) -> some View {
@@ -749,7 +865,7 @@ struct ReaderView: View {
 
     private var bottomBar: some View {
         HStack(spacing: 0) {
-            toolButton("目錄", "list.bullet") { showTOC = true }
+            toolButton(chapters.count > 1 ? "目錄 \(chapters.count)" : "目錄", "list.bullet") { showTOC = true }
             toolButton("書籤", isBookmarkedHere ? "bookmark.fill" : "bookmark") { showBookmarks = true }
             toolButton("搜尋", "magnifyingglass") { showSearch = true }
             speechMenu
@@ -1043,6 +1159,17 @@ struct ReaderView: View {
     private var tocSheet: some View {
         NavigationStack {
             List {
+                Section {
+                    Text("共 \(chapters.count) 章 · 目前第 \(chapterIndex + 1) 章")
+                        .font(.system(size: 13))
+                        .foregroundColor(theme.fg.opacity(0.7))
+                    if chapters.count <= 1, !splitDiagnostic.isEmpty {
+                        Text("分章診斷：\(splitDiagnostic)")
+                            .font(.system(size: 11))
+                            .foregroundColor(theme.fg.opacity(0.55))
+                            .textSelection(.enabled)
+                    }
+                }
                 ForEach(chapters.indices, id: \.self) { index in
                     Button {
                         gotoChapter(index, offset: nil)

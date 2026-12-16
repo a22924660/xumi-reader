@@ -740,6 +740,14 @@ private struct BookCard: View {
                 .foregroundColor(LibraryPalette.purple.opacity(0.85))
                 .lineLimit(1)
 
+            if let chapter = book.lastChapterIndex {
+                Text(book.totalChapters.map { "讀到第 \(chapter + 1) 章 / 共 \($0) 章" }
+                     ?? "讀到第 \(chapter + 1) 章")
+                    .font(.caption2)
+                    .foregroundColor(LibraryPalette.purple.opacity(0.85))
+                    .lineLimit(1)
+            }
+
             HStack(spacing: 6) {
                 ProgressView(value: progressValue)
                     .progressViewStyle(.linear)

@@ -12,6 +12,12 @@ struct Book: Codable, Identifiable, Equatable {
     var totalChars: Int
     var sourceFormat: String
     var bookmarks: [Int]
+    // 閱讀記憶（v1.2.3，舊 library.json 無此欄位時 decodeIfPresent 預設 nil）
+    var lastChapterIndex: Int?
+    var lastChapterTitle: String?
+    var totalChapters: Int?
+    var scrollParagraphIndex: Int?
+    var chapterRatio: Double?
 
     var progress: Double {
         guard totalChars > 0 else { return 0 }
@@ -29,7 +35,12 @@ struct Book: Codable, Identifiable, Equatable {
         charOffset: Int = 0,
         totalChars: Int = 0,
         sourceFormat: String = "txt",
-        bookmarks: [Int] = []
+        bookmarks: [Int] = [],
+        lastChapterIndex: Int? = nil,
+        lastChapterTitle: String? = nil,
+        totalChapters: Int? = nil,
+        scrollParagraphIndex: Int? = nil,
+        chapterRatio: Double? = nil
     ) {
         self.id = id
         self.title = title
@@ -41,6 +52,11 @@ struct Book: Codable, Identifiable, Equatable {
         self.totalChars = totalChars
         self.sourceFormat = sourceFormat
         self.bookmarks = bookmarks
+        self.lastChapterIndex = lastChapterIndex
+        self.lastChapterTitle = lastChapterTitle
+        self.totalChapters = totalChapters
+        self.scrollParagraphIndex = scrollParagraphIndex
+        self.chapterRatio = chapterRatio
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -54,6 +70,11 @@ struct Book: Codable, Identifiable, Equatable {
         case totalChars
         case sourceFormat
         case bookmarks
+        case lastChapterIndex
+        case lastChapterTitle
+        case totalChapters
+        case scrollParagraphIndex
+        case chapterRatio
     }
 
     init(from decoder: Decoder) throws {
@@ -68,6 +89,11 @@ struct Book: Codable, Identifiable, Equatable {
         totalChars = try container.decodeIfPresent(Int.self, forKey: .totalChars) ?? 0
         sourceFormat = try container.decodeIfPresent(String.self, forKey: .sourceFormat) ?? "txt"
         bookmarks = try container.decodeIfPresent([Int].self, forKey: .bookmarks) ?? []
+        lastChapterIndex = try container.decodeIfPresent(Int.self, forKey: .lastChapterIndex)
+        lastChapterTitle = try container.decodeIfPresent(String.self, forKey: .lastChapterTitle)
+        totalChapters = try container.decodeIfPresent(Int.self, forKey: .totalChapters)
+        scrollParagraphIndex = try container.decodeIfPresent(Int.self, forKey: .scrollParagraphIndex)
+        chapterRatio = try container.decodeIfPresent(Double.self, forKey: .chapterRatio)
     }
 }
 
@@ -424,7 +450,12 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    func updateProgress(bookID: UUID, charOffset: Int) {
+    /// 閱讀記憶：charOffset + 章節 + 章內段落/比例 + 最後閱讀時間。
+    /// 一般呼叫節流寫檔（scheduleSave 2 秒）；force（離開/進背景）立即寫。
+    func updateProgress(bookID: UUID, charOffset: Int,
+                        chapterIndex: Int? = nil, chapterTitle: String? = nil,
+                        totalChapters: Int? = nil, paragraphIndex: Int? = nil,
+                        chapterRatio: Double? = nil, force: Bool = false) {
         guard let index = books.firstIndex(where: { $0.id == bookID }) else {
             DiagLog.log("更新閱讀進度失敗：找不到書籍 \(bookID.uuidString)")
             return
@@ -435,10 +466,30 @@ final class LibraryStore: ObservableObject {
             offset = min(offset, books[index].totalChars)
         }
 
-        guard books[index].charOffset != offset else { return }
+        let chapterChanged = chapterIndex != nil && books[index].lastChapterIndex != chapterIndex
+        let changed = books[index].charOffset != offset || chapterChanged
+            || (paragraphIndex != nil && books[index].scrollParagraphIndex != paragraphIndex)
+            || (totalChapters != nil && books[index].totalChapters != totalChapters)
+        guard changed || force else { return }
+
         books[index].charOffset = offset
+        if let chapterIndex { books[index].lastChapterIndex = chapterIndex }
+        if let chapterTitle { books[index].lastChapterTitle = chapterTitle }
+        if let totalChapters { books[index].totalChapters = totalChapters }
+        if let paragraphIndex { books[index].scrollParagraphIndex = paragraphIndex }
+        if let chapterRatio { books[index].chapterRatio = min(max(chapterRatio, 0), 1) }
         books[index].lastReadAt = Date()
-        scheduleSave()
+
+        if chapterChanged || force {
+            DiagLog.log("[進度] 存 \(books[index].title) 章=\(books[index].lastChapterIndex.map { $0 + 1 } ?? 0)"
+                + "/\(books[index].totalChapters ?? 0) 段落=\(books[index].scrollParagraphIndex ?? 0) "
+                + "offset=\(offset) force=\(force)")
+        }
+        if force {
+            saveNow()
+        } else {
+            scheduleSave()
+        }
     }
 
     func toggleBookmark(bookID: UUID, offset: Int) {
