@@ -1,0 +1,69 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Stamp build date
+        run: |
+          STAMP="$(TZ=Asia/Taipei date '+%Y-%m-%d %H:%M') Actions"
+          sed -i '' "s/dev-local/$STAMP/" XumiReader/BuildStamp.swift
+          grep stamp XumiReader/BuildStamp.swift
+
+      - name: Restore image assets (base64)
+        run: |
+          base64 -D -i assets-base64/icon-1024.png.b64 -o XumiReader/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+          base64 -D -i assets-base64/shion-empty.png.b64 -o XumiReader/Assets.xcassets/shion-empty.imageset/shion-empty.png
+          base64 -D -i assets-base64/shion-settings.png.b64 -o XumiReader/Assets.xcassets/shion-settings.imageset/shion-settings.png
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project XumiReader.xcodeproj \
+            -scheme XumiReader \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build 2>&1 | tee build.log
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH="$(find build -name 'XumiReader.app' -type d | head -1)"
+          echo "App: $APP_PATH"
+          test -n "$APP_PATH"
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r XumiReader-unsigned.ipa Payload
+          ls -lh XumiReader-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: XumiReader-unsigned-ipa
+          path: XumiReader-unsigned.ipa
+          retention-days: 30
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          retention-days: 14
