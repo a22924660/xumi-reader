@@ -105,11 +105,12 @@ struct ReaderView: View {
         .foregroundColor(theme.fg)
         .onAppear { start() }
         .onDisappear { finish() }
-        .sheet(isPresented: $showTOC) { tocSheet }
-        .sheet(isPresented: $showBookmarks) { bookmarkSheet }
-        .sheet(isPresented: $showSearch) { searchSheet }
+        .sheet(isPresented: $showTOC) { tocSheet.presentationDetents([.medium, .large]).presentationDragIndicator(.visible) }
+        .sheet(isPresented: $showBookmarks) { bookmarkSheet.presentationDetents([.medium, .large]).presentationDragIndicator(.visible) }
+        .sheet(isPresented: $showSearch) { searchSheet.presentationDetents([.medium, .large]).presentationDragIndicator(.visible) }
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
     }
 
     @ViewBuilder
@@ -279,7 +280,7 @@ struct ReaderView: View {
                     .foregroundColor(theme.fg)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, marginValue)
-                    .padding(.top, 56)
+                    .padding(.top, showToolbar ? 64 : 24)
                     .onTapGesture {
                         withAnimation(.easeInOut(duration: 0.18)) {
                             showToolbar.toggle()
@@ -300,7 +301,7 @@ struct ReaderView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, marginValue)
-                .padding(.bottom, 60)
+                .padding(.bottom, showToolbar ? 96 : 40)
             }
         }
         .id("scroll-\(chapterIndex)")
@@ -359,7 +360,7 @@ struct ReaderView: View {
                 .foregroundColor(theme.fg)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .padding(.horizontal, marginValue)
-                .padding(.top, 56)
+                .padding(.top, showToolbar ? 64 : 24)
                 .padding(.bottom, 8)
 
             HStack(spacing: 8) {
@@ -367,13 +368,14 @@ struct ReaderView: View {
                 Spacer(minLength: 6)
                 Text(currentChapterTitle)
                     .lineLimit(1)
+                    .truncationMode(.tail)
                 Spacer(minLength: 6)
                 Text("全書 \(percentText)")
             }
             .font(.system(size: 12))
             .foregroundColor(theme.fg.opacity(0.6))
             .padding(.horizontal, marginValue)
-            .padding(.bottom, 10)
+            .padding(.bottom, showToolbar ? 84 : 16)
         }
         .contentShape(Rectangle())
         .overlay(tapZones(size: size))
@@ -517,6 +519,7 @@ struct ReaderView: View {
                 .font(.system(size: 14))
                 .multilineTextAlignment(.center)
                 .foregroundColor(theme.fg.opacity(0.75))
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 32)
 
             Button {
@@ -544,6 +547,7 @@ struct ReaderView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+
     // MARK: - Toolbar
 
     private var toolbarLayer: some View {
@@ -568,7 +572,8 @@ struct ReaderView: View {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundColor(theme.fg)
-                    .padding(6)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
@@ -576,12 +581,14 @@ struct ReaderView: View {
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundColor(theme.fg)
                 .lineLimit(1)
+                .truncationMode(.tail)
 
             Spacer(minLength: 4)
 
             Text(percentText)
                 .font(.system(size: 13))
                 .foregroundColor(theme.fg.opacity(0.7))
+                .fixedSize(horizontal: true, vertical: false)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
@@ -606,7 +613,8 @@ struct ReaderView: View {
                 }
             }
         }
-        .padding(.vertical, 8)
+        .padding(.top, 6)
+        .padding(.bottom, 4)
         .background(theme.bg.opacity(0.97))
         .overlay(
             Rectangle()
@@ -624,7 +632,7 @@ struct ReaderView: View {
                 Text(title)
                     .font(.system(size: 10))
             }
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: .infinity, minHeight: 44)
             .foregroundColor(theme.fg)
             .contentShape(Rectangle())
         }
@@ -663,11 +671,13 @@ struct ReaderView: View {
                 Text(speech.isSpeaking ? (speech.isPaused ? "已暫停" : "播放中") : "聽書")
                     .font(.system(size: 10))
             }
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: .infinity, minHeight: 44)
             .foregroundColor(speech.isSpeaking ? theme.accent : theme.fg)
             .contentShape(Rectangle())
         }
     }
+
+
 
     private var settingsPanel: some View {
         VStack(spacing: 12) {
@@ -680,6 +690,8 @@ struct ReaderView: View {
                 Button { decreaseFont() } label: {
                     Image(systemName: "textformat.size.smaller")
                         .foregroundColor(theme.fg)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
 
@@ -691,28 +703,57 @@ struct ReaderView: View {
                 Button { increaseFont() } label: {
                     Image(systemName: "textformat.size.larger")
                         .foregroundColor(theme.fg)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
 
                 Spacer(minLength: 0)
             }
 
-            HStack(spacing: 12) {
-                Button { cycleTheme() } label: {
-                    Label("主題：\(theme.name)", systemImage: "paintpalette")
-                        .font(.system(size: 14))
-                        .foregroundColor(theme.fg)
-                }
-                .buttonStyle(.plain)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    Button { cycleTheme() } label: {
+                        Label("主題：\(theme.name)", systemImage: "paintpalette")
+                            .font(.system(size: 14))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .foregroundColor(theme.fg)
+                    }
+                    .buttonStyle(.plain)
 
-                Spacer(minLength: 0)
+                    Spacer(minLength: 0)
 
-                Button { togglePageMode() } label: {
-                    Label(settings.pageMode, systemImage: "book")
-                        .font(.system(size: 14))
-                        .foregroundColor(theme.fg)
+                    Button { togglePageMode() } label: {
+                        Label(settings.pageMode, systemImage: "book")
+                            .font(.system(size: 14))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .foregroundColor(theme.fg)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
+
+                VStack(alignment: .leading, spacing: 10) {
+                    Button { cycleTheme() } label: {
+                        Label("主題：\(theme.name)", systemImage: "paintpalette")
+                            .font(.system(size: 14))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .foregroundColor(theme.fg)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button { togglePageMode() } label: {
+                        Label(settings.pageMode, systemImage: "book")
+                            .font(.system(size: 14))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .foregroundColor(theme.fg)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .padding(14)

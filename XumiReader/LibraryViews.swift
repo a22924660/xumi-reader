@@ -89,16 +89,25 @@ struct LibraryView: View {
 
     var body: some View {
         NavigationStack {
-            ZStack {
-                LibraryPalette.cream.ignoresSafeArea()
-                content
+            VStack(spacing: 0) {
+                header
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+                    .padding(.bottom, 12)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        searchField
+                        folderChips
+                        statsRow
+                        contentArea
+                    }
+                    .padding(.bottom, 28)
+                }
             }
-            .navigationTitle("許咪閱讀")
-            .navigationBarTitleDisplayMode(.large)
-            .searchable(text: $searchText,
-                        placement: .navigationBarDrawer(displayMode: .always),
-                        prompt: "搜尋書名")
-            .toolbar { toolbarContent }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(LibraryPalette.cream.ignoresSafeArea())
+            .toolbar(.hidden, for: .navigationBar)
             .sheet(isPresented: $showWiFi) {
                 WiFiSheet(store: store)
             }
@@ -140,88 +149,133 @@ struct LibraryView: View {
                 if phase != .active { store.saveNow() }
             }
             .onAppear { consumeImportError(importError) }
-            .tint(LibraryPalette.purple)
+        }
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+        .tint(LibraryPalette.purple)
+    }
+
+    // MARK: 自訂 Header（取代 large title + toolbar）
+
+    private var header: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                headerTitle
+                Spacer(minLength: 8)
+                headerActionButtons
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                headerTitle
+                headerActionButtons
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    // MARK: 內容
-
-    private var content: some View {
-        VStack(spacing: 10) {
-            folderChips
-
-            HStack {
-                Text("共 \(filteredBooks.count) 本")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                Spacer()
-                sortMenu
-            }
-            .padding(.horizontal, 16)
-
-            if filteredBooks.isEmpty {
-                emptyState
-            } else {
-                bookGrid
-            }
-        }
-        .padding(.top, 4)
+    private var headerTitle: some View {
+        Text("許咪閱讀")
+            .font(.system(.title2, design: .rounded).weight(.bold))
+            .foregroundColor(LibraryPalette.ink)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .accessibilityAddTraits(.isHeader)
     }
 
-    private var bookGrid: some View {
-        ScrollView {
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 14),
-                                GridItem(.flexible(), spacing: 14)],
-                      spacing: 14) {
-                ForEach(filteredBooks, id: \.id) { book in
-                    NavigationLink {
-                        ReaderView(book: book)
-                    } label: {
-                        BookCard(book: book)
-                    }
-                    .buttonStyle(.plain)
-                    .contextMenu {
-                        contextMenu(for: book)
-                    }
-                }
+    private var headerActionButtons: some View {
+        HStack(spacing: 8) {
+            Button {
+                newFolderName = ""
+                activeAlert = .newFolder
+            } label: {
+                iconTile("folder.badge.plus")
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 24)
-        }
-    }
-
-    private var emptyState: some View {
-        VStack(spacing: 14) {
-            Spacer(minLength: 0)
-
-            Image("shion-empty")
-                .resizable()
-                .scaledToFit()
-                .frame(height: 180)
-
-            Text("書架空空的，匯入一本小說陪詩音一起讀吧")
-                .font(.subheadline)
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 32)
+            .buttonStyle(.plain)
+            .accessibilityLabel("新增資料夾")
 
             Button {
                 showImporter = true
             } label: {
-                Label("匯入書籍", systemImage: "plus.circle.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 11)
-                    .background(Capsule().fill(LibraryPalette.purple))
-                    .foregroundColor(.white)
+                iconTile("square.and.arrow.down")
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("匯入書籍")
 
-            Spacer(minLength: 0)
-            Spacer(minLength: 0)
+            Button {
+                showWiFi = true
+            } label: {
+                iconTile("wifi")
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Wi-Fi 傳書")
+
+            NavigationLink {
+                SettingsView()
+            } label: {
+                iconTile("gearshape")
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("設定")
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+
+    private func iconTile(_ systemName: String) -> some View {
+        Image(systemName: systemName)
+            .font(.system(size: 20, weight: .semibold))
+            .foregroundColor(LibraryPalette.purple)
+            .frame(width: 36, height: 36)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.white)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(LibraryPalette.pink.opacity(0.22), lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    // MARK: 搜尋框
+
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundColor(LibraryPalette.purple.opacity(0.7))
+
+            TextField("搜尋書名", text: $searchText)
+                .font(.body)
+                .foregroundColor(LibraryPalette.ink)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+                .submitLabel(.search)
+
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(LibraryPalette.pink)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜尋")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .frame(minHeight: 40)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.white)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(LibraryPalette.pink.opacity(0.35), lineWidth: 1)
+        )
+        .padding(.horizontal, 16)
+    }
+
+    // MARK: 分類 chips
 
     private var folderChips: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -229,6 +283,7 @@ struct LibraryView: View {
                 chip(title: "全部", selected: selectedFolder == nil) {
                     selectedFolder = nil
                 }
+
                 ForEach(store.folders, id: \.self) { folder in
                     chip(title: folder, selected: selectedFolder == folder) {
                         selectedFolder = folder
@@ -253,17 +308,32 @@ struct LibraryView: View {
     private func chip(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.subheadline.weight(.semibold))
+                .font(.system(.subheadline, design: .rounded).weight(.semibold))
                 .lineLimit(1)
                 .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(Capsule().fill(selected ? LibraryPalette.pink : Color.white))
+                .padding(.vertical, 7)
+                .background(Capsule().fill(selected ? LibraryPalette.purple : Color.white))
                 .foregroundColor(selected ? .white : LibraryPalette.purple)
                 .overlay(
                     Capsule().stroke(LibraryPalette.pink.opacity(selected ? 0 : 0.35), lineWidth: 1)
                 )
         }
         .buttonStyle(.plain)
+    }
+
+    // MARK: 統計 + 排序
+
+    private var statsRow: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Text("共 \(filteredBooks.count) 本")
+                .font(.footnote)
+                .foregroundColor(.secondary)
+
+            Spacer(minLength: 8)
+
+            sortMenu
+        }
+        .padding(.horizontal, 16)
     }
 
     private var sortMenu: some View {
@@ -284,11 +354,14 @@ struct LibraryView: View {
                 Image(systemName: "arrow.up.arrow.down")
                 Text(currentSortName)
             }
-            .font(.caption.weight(.semibold))
+            .font(.system(.footnote, design: .rounded).weight(.semibold))
             .foregroundColor(LibraryPalette.purple)
             .padding(.horizontal, 12)
-            .padding(.vertical, 7)
+            .padding(.vertical, 6)
             .background(Capsule().fill(Color.white))
+            .overlay(
+                Capsule().stroke(LibraryPalette.pink.opacity(0.35), lineWidth: 1)
+            )
         }
     }
 
@@ -296,42 +369,115 @@ struct LibraryView: View {
         LibrarySortKey(rawValue: settings.sortName)?.rawValue ?? LibrarySortKey.recent.rawValue
     }
 
-    // MARK: Toolbar
+    // MARK: 書格 / 空狀態
 
-    @ToolbarContentBuilder
-    private var toolbarContent: some ToolbarContent {
-        ToolbarItem(placement: .navigationBarLeading) {
-            Button {
-                newFolderName = ""
-                activeAlert = .newFolder
-            } label: {
-                Image(systemName: "folder.badge.plus")
-            }
-            .accessibilityLabel("新增資料夾")
+    @ViewBuilder
+    private var contentArea: some View {
+        if filteredBooks.isEmpty {
+            emptyState
+        } else {
+            bookGrid
         }
+    }
 
-        ToolbarItemGroup(placement: .navigationBarTrailing) {
-            Button {
-                showImporter = true
-            } label: {
-                Image(systemName: "square.and.arrow.down")
+    private var bookGrid: some View {
+        LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
+                            GridItem(.flexible(), spacing: 12)],
+                  spacing: 16) {
+            ForEach(filteredBooks, id: \.id) { book in
+                NavigationLink {
+                    ReaderView(book: book)
+                } label: {
+                    BookCard(book: book)
+                }
+                .buttonStyle(.plain)
+                .contextMenu {
+                    contextMenu(for: book)
+                }
             }
-            .accessibilityLabel("匯入書籍")
-
-            Button {
-                showWiFi = true
-            } label: {
-                Image(systemName: "wifi")
-            }
-            .accessibilityLabel("Wi-Fi 傳書")
-
-            NavigationLink {
-                SettingsView()
-            } label: {
-                Image(systemName: "gearshape")
-            }
-            .accessibilityLabel("設定")
         }
+        .padding(.horizontal, 16)
+        .padding(.top, 2)
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 14) {
+            Image("shion-empty")
+                .resizable()
+                .scaledToFit()
+                .frame(height: 150)
+                .accessibilityHidden(true)
+
+            Text(emptyTitle)
+                .font(.system(.title3, design: .rounded).weight(.semibold))
+                .foregroundColor(LibraryPalette.ink)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text(emptyMessage)
+                .font(.footnote)
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if isSearching {
+                Button {
+                    searchText = ""
+                } label: {
+                    capsuleLabel("清除搜尋", systemImage: "xmark.circle.fill")
+                }
+                .buttonStyle(.plain)
+            } else {
+                Button {
+                    showImporter = true
+                } label: {
+                    capsuleLabel("匯入書籍", systemImage: "plus.circle.fill")
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 24)
+        .padding(.top, 24)
+        .padding(.bottom, 32)
+    }
+
+    private func capsuleLabel(_ title: String, systemImage: String) -> some View {
+        Label(title, systemImage: systemImage)
+            .font(.system(.subheadline, design: .rounded).weight(.semibold))
+            .foregroundColor(.white)
+            .padding(.horizontal, 22)
+            .frame(minHeight: 44)
+            .background(Capsule().fill(LibraryPalette.pink))
+            .contentShape(Capsule())
+    }
+
+    private var searchKeyword: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isSearching: Bool {
+        !searchKeyword.isEmpty
+    }
+
+    private var emptyTitle: String {
+        if isSearching {
+            return "找不到符合「\(searchKeyword)」的書"
+        }
+        if !store.books.isEmpty {
+            return "這個資料夾還沒有書"
+        }
+        return "書架還空空的"
+    }
+
+    private var emptyMessage: String {
+        if isSearching {
+            return "換個關鍵字試試，或清除搜尋瀏覽全部書籍。"
+        }
+        if !store.books.isEmpty {
+            return "換一個資料夾，或匯入新的書到這裡。"
+        }
+        return "匯入一本小說，陪詩音一起讀吧。"
     }
 
     // MARK: 資料整理
@@ -343,9 +489,8 @@ struct LibraryView: View {
             list = list.filter { $0.folder == folder }
         }
 
-        let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !keyword.isEmpty {
-            list = list.filter { $0.title.localizedCaseInsensitiveContains(keyword) }
+        if isSearching {
+            list = list.filter { $0.title.localizedCaseInsensitiveContains(searchKeyword) }
         }
 
         switch settings.sortName {
@@ -401,51 +546,74 @@ struct LibraryView: View {
     // MARK: 匯入
 
     private var allowedTypes: [UTType] {
-        var types: [UTType] = [.plainText]
-        if let epub = UTType(filenameExtension: "epub") {
-            types.append(epub)
+        var types: [UTType] = [.plainText, .text]
+        for ext in ["txt", "md", "markdown", "epub"] {
+            if let type = UTType(filenameExtension: ext) {
+                types.append(type)
+            }
         }
-        return types
+        var seen = Set<String>()
+        return types.filter { seen.insert($0.identifier).inserted }
     }
 
     private func handleImport(_ result: Result<[URL], Error>) {
         switch result {
         case .failure(let error):
-            activeAlert = .importFailed(error.localizedDescription)
+            DiagLog.log("[Library] fileImporter failure：\(error.localizedDescription)")
+            presentAlertAfterImport(.importFailed(error.localizedDescription))
 
         case .success(let urls):
-            guard !urls.isEmpty else { return }
+            DiagLog.log("[Library] fileImporter success，收到 \(urls.count) 個 URL")
+            let names = urls.map { $0.lastPathComponent }.joined(separator: ", ")
+            DiagLog.log("[Library] 檔案：\(names)")
+
+            guard !urls.isEmpty else {
+                presentAlertAfterImport(.importFailed("沒有收到任何檔案。"))
+                return
+            }
 
             var successCount = 0
             var failures: [String] = []
 
             for url in urls {
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 do {
                     _ = try store.importFile(url: url)
                     successCount += 1
                 } catch {
+                    DiagLog.log("[Library] 匯入失敗 \(url.lastPathComponent)：\(error.localizedDescription)")
                     failures.append("\(url.lastPathComponent)：\(error.localizedDescription)")
                 }
             }
 
             store.saveNow()
 
-            if failures.isEmpty {
-                activeAlert = .importSummary("成功匯入 \(successCount) 本書。")
-            } else if successCount > 0 {
-                activeAlert = .importSummary("成功 \(successCount) 本，失敗 \(failures.count) 本。\n" + failures.joined(separator: "\n"))
-            } else {
-                activeAlert = .importFailed(failures.joined(separator: "\n"))
+            if successCount > 0 {
+                selectedFolder = nil
+                searchText = ""
             }
+
+            DiagLog.log("[Library] 匯入完成，成功 \(successCount) 本，失敗 \(failures.count) 本，書架共 \(store.books.count) 本")
+
+            if failures.isEmpty {
+                presentAlertAfterImport(.importSummary("成功匯入 \(successCount) 本書。"))
+            } else if successCount > 0 {
+                presentAlertAfterImport(.importSummary("成功 \(successCount) 本，失敗 \(failures.count) 本。\n" + failures.joined(separator: "\n")))
+            } else {
+                presentAlertAfterImport(.importFailed(failures.joined(separator: "\n")))
+            }
+        }
+    }
+
+    private func presentAlertAfterImport(_ alert: LibraryAlert) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            activeAlert = alert
         }
     }
 
     private func consumeImportError(_ message: String?) {
         guard let message, !message.isEmpty else { return }
         importError = nil
-        activeAlert = .importFailed(message)
+        presentAlertAfterImport(.importFailed(message))
     }
 
     // MARK: Alert
@@ -506,46 +674,29 @@ private struct BookCard: View {
     }
 
     private var folderLabel: String {
-        let raw = String(describing: book.folder)
-        return (raw.isEmpty || raw == "nil") ? "未分類" : raw
+        book.folder.isEmpty ? "未分類" : book.folder
     }
 
     private var formatLabel: String {
-        String(describing: book.sourceFormat).uppercased()
+        book.sourceFormat.uppercased()
+    }
+
+    private var coverInitial: String {
+        let trimmed = book.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "書" : String(trimmed.prefix(1))
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ZStack(alignment: .topTrailing) {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(
-                        LinearGradient(colors: [LibraryPalette.softPink,
-                                                LibraryPalette.pink.opacity(0.55)],
-                                       startPoint: .topLeading,
-                                       endPoint: .bottomTrailing)
-                    )
-                    .frame(height: 108)
-                    .overlay(
-                        Image(systemName: "book.closed.fill")
-                            .font(.system(size: 30, weight: .semibold))
-                            .foregroundColor(.white.opacity(0.92))
-                    )
-
-                Text(formatLabel)
-                    .font(.system(size: 10, weight: .bold))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(Color.white.opacity(0.92)))
-                    .foregroundColor(LibraryPalette.purple)
-                    .padding(8)
-            }
+        VStack(alignment: .leading, spacing: 6) {
+            cover
 
             Text(book.title)
-                .font(.subheadline.weight(.semibold))
+                .font(.footnote.weight(.semibold))
                 .foregroundColor(LibraryPalette.ink)
-                .lineLimit(2)
+                .lineLimit(2, reservesSpace: true)
+                .minimumScaleFactor(0.9)
                 .multilineTextAlignment(.leading)
-                .frame(height: 38, alignment: .topLeading)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
             Text(folderLabel)
                 .font(.caption2)
@@ -555,13 +706,13 @@ private struct BookCard: View {
             HStack(spacing: 6) {
                 ProgressView(value: progressValue)
                     .progressViewStyle(.linear)
-                    .tint(LibraryPalette.purple)
+                    .tint(LibraryPalette.pink)
                 Text("\(Int(progressValue * 100))%")
                     .font(.caption2.monospacedDigit())
                     .foregroundColor(.secondary)
             }
         }
-        .padding(10)
+        .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -569,9 +720,38 @@ private struct BookCard: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(LibraryPalette.pink.opacity(0.25), lineWidth: 1)
+                .stroke(LibraryPalette.pink.opacity(0.22), lineWidth: 1)
         )
-        .shadow(color: LibraryPalette.pink.opacity(0.12), radius: 6, x: 0, y: 3)
+        .shadow(color: Color.black.opacity(0.06), radius: 8, x: 0, y: 2)
+    }
+
+    private var cover: some View {
+        RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .fill(
+                LinearGradient(colors: [LibraryPalette.softPink,
+                                        LibraryPalette.pink.opacity(0.6)],
+                               startPoint: .topLeading,
+                               endPoint: .bottomTrailing)
+            )
+            .aspectRatio(1.25, contentMode: .fit)
+            .overlay(
+                Text(coverInitial)
+                    .font(.system(size: 34, weight: .bold, design: .rounded))
+                    .foregroundColor(.white.opacity(0.92))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                    .padding(8)
+            )
+            .overlay(alignment: .topTrailing) {
+                Text(formatLabel)
+                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color.white.opacity(0.92)))
+                    .foregroundColor(LibraryPalette.purple)
+                    .padding(6)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 }
 
@@ -585,65 +765,70 @@ private struct WiFiSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 18) {
-                Spacer(minLength: 8)
+            ScrollView {
+                VStack(spacing: 16) {
+                    Image(systemName: "wifi.router.fill")
+                        .font(.system(size: 46, weight: .semibold))
+                        .foregroundColor(LibraryPalette.purple)
+                        .padding(.top, 8)
+                        .accessibilityHidden(true)
 
-                Image(systemName: "wifi.router.fill")
-                    .font(.system(size: 46, weight: .semibold))
-                    .foregroundColor(LibraryPalette.purple)
+                    Text("在同一個 Wi-Fi 網域下，用瀏覽器打開這個網址就能傳書給詩音")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
 
-                Text("在同一個 Wi-Fi 網域下，用瀏覽器打開這個網址就能傳書給詩音")
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 28)
+                    Text(server.urlString ?? "伺服器啟動中…")
+                        .font(.system(.title3, design: .rounded).weight(.bold))
+                        .foregroundColor(LibraryPalette.purple)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .padding(.vertical, 14)
+                        .padding(.horizontal, 16)
+                        .frame(maxWidth: .infinity)
+                        .background(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .fill(LibraryPalette.softPink)
+                        )
 
-                Text(server.urlString ?? "伺服器啟動中…")
-                    .font(.system(size: 24, weight: .bold, design: .rounded))
-                    .foregroundColor(LibraryPalette.purple)
-                    .multilineTextAlignment(.center)
-                    .textSelection(.enabled)
-                    .padding(.vertical, 16)
-                    .padding(.horizontal, 18)
-                    .frame(maxWidth: .infinity)
-                    .background(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .fill(LibraryPalette.softPink)
-                    )
-                    .padding(.horizontal, 24)
+                    Label(server.isRunning ? "伺服器運作中" : "伺服器已停止",
+                          systemImage: server.isRunning ? "checkmark.circle.fill" : "stop.circle")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(server.isRunning ? .green : .secondary)
 
-                Label(server.isRunning ? "伺服器運作中" : "伺服器已停止",
-                      systemImage: server.isRunning ? "checkmark.circle.fill" : "stop.circle")
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(server.isRunning ? .green : .secondary)
+                    Text(status)
+                        .font(.footnote)
+                        .foregroundColor(LibraryPalette.ink)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
 
-                Text(status)
-                    .font(.footnote)
-                    .foregroundColor(LibraryPalette.ink)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 24)
+                    Button {
+                        #if canImport(UIKit)
+                        UIPasteboard.general.string = server.urlString
+                        status = "網址已複製"
+                        #endif
+                    } label: {
+                        Label("複製網址", systemImage: "doc.on.doc")
+                            .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 22)
+                            .frame(minHeight: 44)
+                            .background(Capsule().fill(LibraryPalette.pink))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
 
-                Button {
-                    #if canImport(UIKit)
-                    UIPasteboard.general.string = server.urlString
-                    status = "網址已複製"
-                    #endif
-                } label: {
-                    Label("複製網址", systemImage: "doc.on.doc")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 10)
-                        .background(Capsule().fill(LibraryPalette.pink))
-                        .foregroundColor(.white)
+                    Spacer(minLength: 0)
                 }
-                .buttonStyle(.plain)
-
-                Spacer()
+                .padding(.horizontal, 20)
+                .padding(.bottom, 24)
             }
-            .frame(maxWidth: .infinity)
             .background(LibraryPalette.cream.ignoresSafeArea())
             .navigationTitle("Wi-Fi 傳書")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.visible, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("關閉") { dismiss() }
@@ -747,24 +932,28 @@ struct SettingsView: View {
             }
 
             Section {
-                HStack(spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
                     Image("shion-settings")
                         .resizable()
                         .scaledToFit()
                         .frame(width: 48, height: 48)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .accessibilityHidden(true)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text("許咪閱讀")
                             .font(.subheadline.weight(.semibold))
+                            .fixedSize(horizontal: false, vertical: true)
                         Text("版本 \(appVersion)")
                             .font(.caption)
                             .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                         Text("建置 \(BuildStamp.stamp)")
                             .font(.caption2)
                             .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    Spacer()
+                    Spacer(minLength: 0)
                 }
             } header: {
                 Text("關於")
@@ -784,6 +973,7 @@ struct SettingsView: View {
         .background(LibraryPalette.cream.ignoresSafeArea())
         .navigationTitle("設定")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
         .tint(LibraryPalette.purple)
     }
 }
@@ -805,6 +995,7 @@ struct LogView: View {
         .background(LibraryPalette.cream.ignoresSafeArea())
         .navigationTitle("診斷記錄")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 Button {

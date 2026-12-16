@@ -151,26 +151,96 @@ final class LibraryStore: ObservableObject {
             }
         }
 
-        DiagLog.log("開始匯入檔案：\(url.lastPathComponent)")
+        let fileManager = FileManager.default
+        let ext = url.pathExtension.lowercased()
+        DiagLog.log("開始匯入檔案：\(url.lastPathComponent)，副檔名：\(ext.isEmpty ? "無" : ext)")
 
-        let data: Data
-        do {
-            data = try Data(contentsOf: url)
-        } catch {
-            DiagLog.log("讀取匯入檔案失敗：\(url.lastPathComponent)，原因：\(error.localizedDescription)")
-            throw LibraryError.ioFailed("無法讀取檔案：\(error.localizedDescription)")
+        let resourceValues = try? url.resourceValues(forKeys: [
+            .fileSizeKey,
+            .isUbiquitousItemKey,
+            .ubiquitousItemDownloadingStatusKey
+        ])
+
+        if let fileSize = resourceValues?.fileSize {
+            DiagLog.log("匯入來源檔案大小：\(fileSize) bytes，副檔名：\(ext.isEmpty ? "無" : ext)")
+        } else {
+            DiagLog.log("匯入來源檔案大小未知，副檔名：\(ext.isEmpty ? "無" : ext)")
         }
+
+        if resourceValues?.isUbiquitousItem == true {
+            let downloadStatus = resourceValues?.ubiquitousItemDownloadingStatus
+
+            if downloadStatus == .notDownloaded {
+                do {
+                    try fileManager.startDownloadingUbiquitousItem(at: url)
+                    DiagLog.log("iCloud 檔案尚未下載，已開始下載：\(url.lastPathComponent)")
+                } catch {
+                    let nsError = error as NSError
+                    DiagLog.log("iCloud 檔案下載失敗：\(url.lastPathComponent)，domain：\(nsError.domain)，code：\(nsError.code)，原因：\(nsError.localizedDescription)")
+                }
+            } else if let downloadStatus = downloadStatus {
+                DiagLog.log("iCloud 檔案下載狀態：\(downloadStatus.rawValue)，檔案：\(url.lastPathComponent)")
+            } else {
+                DiagLog.log("無法取得 iCloud 檔案下載狀態：\(url.lastPathComponent)")
+            }
+        }
+
+        var coordinatorError: NSError?
+        var coordinatedData: Data?
+        var coordinatedReadError: Error?
+
+        let coordinator = NSFileCoordinator()
+        coordinator.coordinate(
+            readingItemAt: url,
+            options: .withoutChanges,
+            error: &coordinatorError
+        ) { readURL in
+            do {
+                coordinatedData = try Data(contentsOf: readURL)
+            } catch {
+                coordinatedReadError = error
+            }
+        }
+
+        if let coordinatorError = coordinatorError {
+            DiagLog.log("協調讀取匯入檔案失敗：\(url.lastPathComponent)，domain：\(coordinatorError.domain)，code：\(coordinatorError.code)，原因：\(coordinatorError.localizedDescription)")
+            throw LibraryError.ioFailed("無法協調讀取檔案（\(coordinatorError.domain) \(coordinatorError.code)）：\(coordinatorError.localizedDescription)")
+        }
+
+        if let coordinatedReadError = coordinatedReadError {
+            let nsError = coordinatedReadError as NSError
+            DiagLog.log("讀取匯入檔案失敗：\(url.lastPathComponent)，domain：\(nsError.domain)，code：\(nsError.code)，原因：\(nsError.localizedDescription)")
+            throw LibraryError.ioFailed("無法讀取檔案（\(nsError.domain) \(nsError.code)）：\(nsError.localizedDescription)")
+        }
+
+        guard let data = coordinatedData else {
+            DiagLog.log("讀取匯入檔案失敗：\(url.lastPathComponent)，未取得任何資料")
+            throw LibraryError.ioFailed("無法讀取檔案：未取得任何資料")
+        }
+
+        DiagLog.log("讀取匯入檔案成功：\(url.lastPathComponent)，副檔名：\(ext.isEmpty ? "無" : ext)，大小：\(data.count) bytes")
 
         return try importData(data, fileName: url.lastPathComponent)
     }
 
     func importData(_ data: Data, fileName: String) throws -> Book {
-        let ext = (fileName as NSString).pathExtension.lowercased()
-        DiagLog.log("準備匯入資料：\(fileName)，格式：\(ext.isEmpty ? "未知" : ext)，大小：\(data.count) bytes")
+        var ext = (fileName as NSString).pathExtension.lowercased()
+        let originalExt = ext
 
-        guard !ext.isEmpty, ["txt", "md", "epub"].contains(ext) else {
-            DiagLog.log("匯入失敗：不支援的副檔名 \(ext)")
-            throw LibraryError.unsupportedType(ext.isEmpty ? "未知" : ext)
+        if ext.isEmpty {
+            DiagLog.log("匯入資料無副檔名，嘗試以 txt 解碼：\(fileName)")
+            ext = "txt"
+        }
+
+        if ext == "markdown" {
+            ext = "md"
+        }
+
+        DiagLog.log("準備匯入資料：\(fileName)，原始格式：\(originalExt.isEmpty ? "未知" : originalExt)，處理格式：\(ext)，大小：\(data.count) bytes")
+
+        guard ["txt", "md", "epub"].contains(ext) else {
+            DiagLog.log("匯入失敗：不支援的副檔名 \(originalExt.isEmpty ? "未知" : originalExt)")
+            throw LibraryError.unsupportedType(originalExt.isEmpty ? "未知" : originalExt)
         }
 
         let rawText: String
@@ -184,7 +254,7 @@ final class LibraryStore: ObservableObject {
                     throw LibraryError.decodeFailed("無法判斷文字檔編碼")
                 }
                 rawText = decoded.text
-                DiagLog.log("文字解碼完成，編碼：\(decoded.encodingName)，字元數：\(rawText.count)")
+                DiagLog.log("文字解碼完成，格式：\(ext)，編碼：\(decoded.encodingName)，字元數：\(rawText.count)")
             default:
                 throw LibraryError.unsupportedType(ext)
             }
@@ -228,8 +298,9 @@ final class LibraryStore: ObservableObject {
             try textData.write(to: targetURL, options: .atomic)
             DiagLog.log("已寫入書本檔案：\(storedFileName)，字元數：\(text.count)")
         } catch {
-            DiagLog.log("寫入書本檔案失敗：\(storedFileName)，原因：\(error.localizedDescription)")
-            throw LibraryError.ioFailed("無法寫入書本檔案：\(error.localizedDescription)")
+            let nsError = error as NSError
+            DiagLog.log("寫入書本檔案失敗：\(storedFileName)，domain：\(nsError.domain)，code：\(nsError.code)，原因：\(nsError.localizedDescription)")
+            throw LibraryError.ioFailed("無法寫入書本檔案（\(nsError.domain) \(nsError.code)）：\(nsError.localizedDescription)")
         }
 
         let book = Book(
@@ -247,6 +318,7 @@ final class LibraryStore: ObservableObject {
 
         textCache[book.id] = text
         books.append(book)
+        DiagLog.log("匯入成功 append 後書籍數：\(books.count)")
         saveNow()
 
         DiagLog.log("匯入成功：\(book.title)，書籍 ID：\(book.id.uuidString)")
@@ -452,9 +524,10 @@ final class LibraryStore: ObservableObject {
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(payload)
             try data.write(to: libraryURL, options: .atomic)
-            DiagLog.log("已儲存書庫：\(books.count) 本書、\(extraFolders.count) 個資料夾")
+            DiagLog.log("已儲存 library.json：\(libraryURL.path)，位元組數：\(data.count)，書籍數：\(books.count)，資料夾數：\(extraFolders.count)")
         } catch {
-            DiagLog.log("儲存 library.json 失敗：\(error.localizedDescription)")
+            let nsError = error as NSError
+            DiagLog.log("儲存 library.json 失敗：\(libraryURL.path)，domain：\(nsError.domain)，code：\(nsError.code)，原因：\(nsError.localizedDescription)")
         }
     }
 
@@ -494,17 +567,49 @@ final class LibraryStore: ObservableObject {
         let url = documents.appendingPathComponent("library.json")
 
         guard fileManager.fileExists(atPath: url.path) else {
-            DiagLog.log("尚無 library.json，從空書庫開始")
+            DiagLog.log("library.json 不存在，從空書庫開始：\(url.path)")
+            return ([], [])
+        }
+
+        if let attributes = try? fileManager.attributesOfItem(atPath: url.path),
+           let size = attributes[.size] as? NSNumber {
+            DiagLog.log("library.json 存在，大小：\(size.int64Value) bytes，路徑：\(url.path)")
+        } else {
+            DiagLog.log("library.json 存在，但無法取得檔案大小，路徑：\(url.path)")
+        }
+
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+            DiagLog.log("library.json 讀取完成，大小：\(data.count) bytes")
+        } catch {
+            let nsError = error as NSError
+            DiagLog.log("讀取 library.json 失敗：domain：\(nsError.domain)，code：\(nsError.code)，原因：\(nsError.localizedDescription)")
             return ([], [])
         }
 
         do {
-            let data = try Data(contentsOf: url)
             let decoded = try JSONDecoder().decode(LibraryData.self, from: data)
-            DiagLog.log("已載入 library.json，書籍數：\(decoded.books.count)")
+            DiagLog.log("library.json 解碼成功，書籍數：\(decoded.books.count)，資料夾數：\(decoded.folders.count)")
             return (decoded.books, decoded.folders)
         } catch {
-            DiagLog.log("載入 library.json 失敗：\(error.localizedDescription)")
+            let nsError = error as NSError
+            DiagLog.log("解碼 library.json 失敗：domain：\(nsError.domain)，code：\(nsError.code)，原因：\(nsError.localizedDescription)")
+
+            let timestampFormatter = DateFormatter()
+            timestampFormatter.locale = Locale(identifier: "en_US_POSIX")
+            timestampFormatter.dateFormat = "yyyyMMdd-HHmmss-SSS"
+            let backupFileName = "library-corrupt-\(timestampFormatter.string(from: Date())).json"
+            let backupURL = documents.appendingPathComponent(backupFileName)
+
+            do {
+                try fileManager.moveItem(at: url, to: backupURL)
+                DiagLog.log("已將損壞的 library.json 備份為：\(backupFileName)，路徑：\(backupURL.path)")
+            } catch {
+                let backupError = error as NSError
+                DiagLog.log("備份損壞的 library.json 失敗：domain：\(backupError.domain)，code：\(backupError.code)，原因：\(backupError.localizedDescription)")
+            }
+
             return ([], [])
         }
     }
