@@ -158,44 +158,166 @@ struct Chapter: Identifiable, Equatable {
 
 enum ChapterSplitter {
 
-    private static let titleRegex: NSRegularExpression? = {
-        let pattern = "^(?:第[0-9０-９零一二三四五六七八九十百千萬万两兩]{1,12}[章節节回卷部篇集話话].*"
-            + "|楔子.*|序章.*|序言.*|前言.*|引子.*|尾聲.*|尾声.*|後記.*|后记.*|番外.*"
-            + "|終章.*|终章.*|大結局.*|大结局.*)$"
+    // 寬容識別、靠防誤判把關（v1.2.0）：
+    // 嚴格規則：行首裝飾/括號 + 標題核心（第X章/卷一/上卷/Chapter One/楔子…），整行 <=60 字。
+    // 純數字小節（1. / 2、/ 【3】/ 1話 / No.1）：全書 >=3 個且大致遞增才收。
+    // 嚴格結果 <3 章時寬鬆補掃：行首 10 字內（前綴須以括號/分隔符結尾，如《書名》第一章）
+    // 出現第X章/Chapter X 模式、整行 <=60、排除問句與引號開頭對話行，較多才採用。
+
+    private static let num = "[0-9０-９]+|[零一二三四五六七八九十百千萬万两兩]+"
+    private static let deco = "[\\s　★☆◆◇■□●○※§¶#\\*=\\-—·~～]*"
+    private static let openBracket = "[【〔\\[《〈「『\\(（]"
+    private static let closeBracket = "[】〕\\]》〉」』\\)）]"
+    private static let engNum = "(?i:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)"
+
+    private static var core: String {
+        "(?:第(?:" + num + ")[章節节回卷部篇集話话幕]"
+            + "|(?:上|中|下)卷|卷(?:" + num + ")"
+            + "|(?i:chapter|part|episode)[\\s\\.．:：\\-—]*(?:[0-9０-９]+|" + engNum + ")"
+            + "|(?:楔子|序章|序言|前言|引子|尾聲|尾声|後記|后记|番外|終章|终章|大結局|大结局|內容簡介|内容简介|簡介|简介)"
+            + "(?=$|" + closeBracket + "|[\\s　：:、\\.\\-—·]))"
+    }
+
+    private static let strictRegex: NSRegularExpression? = {
+        let pattern = "^" + deco + "(?:" + openBracket + "\\s*)?" + core
+            + "(?:\\s*" + closeBracket + ")?(?:[\\s　：:、\\.\\-—·]*.*)?$"
         return try? NSRegularExpression(pattern: pattern)
     }()
+
+    private static let numOnlyRegex: NSRegularExpression? = {
+        let pattern = "^" + deco + "(?:" + openBracket + "\\s*)?(?:(?i:no)\\.?\\s*)?"
+            + "([0-9０-９]{1,4})(?:\\s*[話话])?\\s*[\\.、．:]?\\s*(?:" + closeBracket + ")?$"
+        return try? NSRegularExpression(pattern: pattern)
+    }()
+
+    private static let looseRegex: NSRegularExpression? = {
+        let pattern = "^(?:" + deco + "|.{1,10}?(?:" + closeBracket + "|[\\s　：:、\\-—·]))\\s*"
+            + "(?:第(?:" + num + ")[章節节回卷部篇集話话幕]"
+            + "|(?i:chapter|episode)[\\s\\.．]*(?:[0-9０-９]+|" + engNum + "))"
+        return try? NSRegularExpression(pattern: pattern)
+    }()
+
+    private static let leadingDecoRegex = try? NSRegularExpression(pattern: "^[★☆◆◇■□●○※§¶#\\*=\\-—·~～\\s　]+")
+    private static let trailingDecoRegex = try? NSRegularExpression(pattern: "[★☆◆◇■□●○※§¶#\\*=\\-—·~～\\s　]+$")
+    private static let bracketPairRegex = try? NSRegularExpression(
+        pattern: "^" + openBracket + "\\s*(.*?)\\s*" + closeBracket + "\\s*")
+    private static let multiSpaceRegex = try? NSRegularExpression(pattern: "\\s+")
 
     static func split(_ text: String) -> [Chapter] {
         guard !text.isEmpty else { return [Chapter(index: 0, title: "全文", start: 0)] }
 
-        var chapters: [Chapter] = []
+        let rawLines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        var lines: [String] = []
+        var offsets: [Int] = []
         var offset = 0
-
-        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+        for line in rawLines {
             let raw = String(line)
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if isTitle(trimmed) {
-                if chapters.isEmpty && offset > 0 {
-                    let prefix = String(text.prefix(offset))
-                    if !prefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        chapters.append(Chapter(index: 0, title: "開始", start: 0))
-                    }
-                }
-                chapters.append(Chapter(index: chapters.count, title: trimmed, start: offset))
-            }
+            lines.append(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+            offsets.append(offset)
             offset += raw.count + 1
         }
 
-        if chapters.isEmpty { return [Chapter(index: 0, title: "全文", start: 0)] }
+        // 純數字小節兩階段：先收集，>=3 且大致遞增才啟用
+        var numeric: [(line: Int, value: Int)] = []
+        for (i, t) in lines.enumerated() where !t.isEmpty && t.count <= 12 {
+            if let v = numericValue(t) { numeric.append((i, v)) }
+        }
+        var numericTitles: [Int: Int] = [:]
+        if numeric.count >= 3 {
+            var increasing = 0
+            for k in 1..<numeric.count where numeric[k].value > numeric[k - 1].value {
+                increasing += 1
+            }
+            if Double(increasing) >= max(1.0, Double(numeric.count - 1) * 0.6) {
+                for item in numeric { numericTitles[item.line] = item.value }
+            }
+        }
+
+        func collect(loose: Bool) -> [(title: String, start: Int)] {
+            var result: [(title: String, start: Int)] = []
+            for (i, t) in lines.enumerated() {
+                if isStrictTitle(t) {
+                    result.append((cleanTitle(t), offsets[i]))
+                } else if let v = numericTitles[i] {
+                    result.append(("第 \(v) 節", offsets[i]))
+                } else if loose && isLooseTitle(t) {
+                    result.append((cleanTitle(t), offsets[i]))
+                }
+            }
+            return result
+        }
+
+        var found = collect(loose: false)
+        if found.count < 3 {
+            let looseFound = collect(loose: true)
+            if looseFound.count > found.count { found = looseFound }
+        }
+
+        guard !found.isEmpty else { return [Chapter(index: 0, title: "全文", start: 0)] }
+
+        var chapters: [Chapter] = []
+        if found[0].start > 0 {
+            let prefix = String(text.prefix(found[0].start))
+            if !prefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                chapters.append(Chapter(index: 0, title: "開始", start: 0))
+            }
+        }
+        for item in found {
+            chapters.append(Chapter(index: chapters.count, title: item.title, start: item.start))
+        }
         return chapters
     }
 
-    private static func isTitle(_ s: String) -> Bool {
-        guard !s.isEmpty, s.count <= 40 else { return false }
-        guard let re = titleRegex else { return false }
+    private static func fullMatch(_ re: NSRegularExpression?, _ s: String) -> Bool {
+        guard let re = re else { return false }
         let range = NSRange(s.startIndex..<s.endIndex, in: s)
         guard let m = re.firstMatch(in: s, options: [], range: range) else { return false }
         return m.range == range
+    }
+
+    private static func isStrictTitle(_ s: String) -> Bool {
+        guard !s.isEmpty, s.count <= 60 else { return false }
+        return fullMatch(strictRegex, s)
+    }
+
+    private static func isLooseTitle(_ s: String) -> Bool {
+        guard !s.isEmpty, s.count <= 60 else { return false }
+        if let first = s.first, "“「『\"'".contains(first) { return false }
+        if s.contains("？") || s.contains("?") { return false }
+        guard let re = looseRegex else { return false }
+        let range = NSRange(s.startIndex..<s.endIndex, in: s)
+        return re.firstMatch(in: s, options: [], range: range) != nil
+    }
+
+    private static func numericValue(_ s: String) -> Int? {
+        guard let re = numOnlyRegex else { return nil }
+        let range = NSRange(s.startIndex..<s.endIndex, in: s)
+        guard let m = re.firstMatch(in: s, options: [], range: range),
+              m.range == range, m.numberOfRanges > 1,
+              let r = Range(m.range(at: 1), in: s) else { return nil }
+        let digits = String(s[r]).map { ch -> Character in
+            if let v = ch.unicodeScalars.first?.value, (0xFF10...0xFF19).contains(v) {
+                return Character(UnicodeScalar(v - 0xFF10 + 0x30)!)
+            }
+            return ch
+        }
+        return Int(String(digits))
+    }
+
+    /// 目錄標題清理：去裝飾符號與外層括號（【第1章】→ 第1章），保留後面標題。
+    private static func cleanTitle(_ s: String) -> String {
+        var result = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        result = replace(leadingDecoRegex, in: result, with: "")
+        result = replace(trailingDecoRegex, in: result, with: "")
+        result = replace(bracketPairRegex, in: result, with: "$1 ")
+        result = replace(multiSpaceRegex, in: result, with: " ")
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func replace(_ re: NSRegularExpression?, in s: String, with template: String) -> String {
+        guard let re = re else { return s }
+        let range = NSRange(s.startIndex..<s.endIndex, in: s)
+        return re.stringByReplacingMatches(in: s, options: [], range: range, withTemplate: template)
     }
 }
 
