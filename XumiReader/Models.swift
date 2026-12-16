@@ -97,6 +97,7 @@ final class LibraryStore: ObservableObject {
 
     private var textCache: [UUID: String] = [:]
     private var lastSaveDate: Date = .distantPast
+    private var lastSavedData: Data?
     private var pendingSaveWorkItem: DispatchWorkItem?
     private let saveThrottle: TimeInterval = 2
 
@@ -143,87 +144,31 @@ final class LibraryStore: ObservableObject {
         return result.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
-    func importFile(url: URL) throws -> Book {
-        let accessing = url.startAccessingSecurityScopedResource()
-        defer {
-            if accessing {
-                url.stopAccessingSecurityScopedResource()
-            }
-        }
+    // MARK: 匯入（prepare 背景安全 / commit 主執行緒）
 
-        let fileManager = FileManager.default
-        let ext = url.pathExtension.lowercased()
-        DiagLog.log("開始匯入檔案：\(url.lastPathComponent)，副檔名：\(ext.isEmpty ? "無" : ext)")
-
-        let resourceValues = try? url.resourceValues(forKeys: [
-            .fileSizeKey,
-            .isUbiquitousItemKey,
-            .ubiquitousItemDownloadingStatusKey
-        ])
-
-        if let fileSize = resourceValues?.fileSize {
-            DiagLog.log("匯入來源檔案大小：\(fileSize) bytes，副檔名：\(ext.isEmpty ? "無" : ext)")
-        } else {
-            DiagLog.log("匯入來源檔案大小未知，副檔名：\(ext.isEmpty ? "無" : ext)")
-        }
-
-        if resourceValues?.isUbiquitousItem == true {
-            let downloadStatus = resourceValues?.ubiquitousItemDownloadingStatus
-
-            if downloadStatus == .notDownloaded {
-                do {
-                    try fileManager.startDownloadingUbiquitousItem(at: url)
-                    DiagLog.log("iCloud 檔案尚未下載，已開始下載：\(url.lastPathComponent)")
-                } catch {
-                    let nsError = error as NSError
-                    DiagLog.log("iCloud 檔案下載失敗：\(url.lastPathComponent)，domain：\(nsError.domain)，code：\(nsError.code)，原因：\(nsError.localizedDescription)")
-                }
-            } else if let downloadStatus = downloadStatus {
-                DiagLog.log("iCloud 檔案下載狀態：\(downloadStatus.rawValue)，檔案：\(url.lastPathComponent)")
-            } else {
-                DiagLog.log("無法取得 iCloud 檔案下載狀態：\(url.lastPathComponent)")
-            }
-        }
-
-        var coordinatorError: NSError?
-        var coordinatedData: Data?
-        var coordinatedReadError: Error?
-
-        let coordinator = NSFileCoordinator()
-        coordinator.coordinate(
-            readingItemAt: url,
-            options: .withoutChanges,
-            error: &coordinatorError
-        ) { readURL in
-            do {
-                coordinatedData = try Data(contentsOf: readURL)
-            } catch {
-                coordinatedReadError = error
-            }
-        }
-
-        if let coordinatorError = coordinatorError {
-            DiagLog.log("協調讀取匯入檔案失敗：\(url.lastPathComponent)，domain：\(coordinatorError.domain)，code：\(coordinatorError.code)，原因：\(coordinatorError.localizedDescription)")
-            throw LibraryError.ioFailed("無法協調讀取檔案（\(coordinatorError.domain) \(coordinatorError.code)）：\(coordinatorError.localizedDescription)")
-        }
-
-        if let coordinatedReadError = coordinatedReadError {
-            let nsError = coordinatedReadError as NSError
-            DiagLog.log("讀取匯入檔案失敗：\(url.lastPathComponent)，domain：\(nsError.domain)，code：\(nsError.code)，原因：\(nsError.localizedDescription)")
-            throw LibraryError.ioFailed("無法讀取檔案（\(nsError.domain) \(nsError.code)）：\(nsError.localizedDescription)")
-        }
-
-        guard let data = coordinatedData else {
-            DiagLog.log("讀取匯入檔案失敗：\(url.lastPathComponent)，未取得任何資料")
-            throw LibraryError.ioFailed("無法讀取檔案：未取得任何資料")
-        }
-
-        DiagLog.log("讀取匯入檔案成功：\(url.lastPathComponent)，副檔名：\(ext.isEmpty ? "無" : ext)，大小：\(data.count) bytes")
-
-        return try importData(data, fileName: url.lastPathComponent)
+    struct PreparedImport {
+        let book: Book
+        let text: String
     }
 
-    func importData(_ data: Data, fileName: String) throws -> Book {
+    /// 背景安全：只讀檔與解碼寫檔，不碰 @Published / textCache。
+    /// asCopy picker 給的是沙盒複本，直接讀取即可，不用 NSFileCoordinator。
+    func prepareImportFile(url: URL) throws -> PreparedImport {
+        DiagLog.log("[Import] prepareImportFile 開始：\(url.lastPathComponent)")
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            let nsError = error as NSError
+            DiagLog.log("[Import] 讀取失敗 \(url.lastPathComponent) domain=\(nsError.domain) code=\(nsError.code) 原因：\(nsError.localizedDescription)")
+            throw LibraryError.ioFailed("無法讀取檔案（\(nsError.domain) \(nsError.code)）：\(nsError.localizedDescription)")
+        }
+        DiagLog.log("[Import] 讀取成功 \(url.lastPathComponent)，\(data.count) bytes")
+        return try prepareImportData(data, fileName: url.lastPathComponent)
+    }
+
+    /// 背景安全：解碼 + 寫 Books/<uuid>.txt，不 append、不存 library.json。
+    func prepareImportData(_ data: Data, fileName: String) throws -> PreparedImport {
         var ext = (fileName as NSString).pathExtension.lowercased()
         let originalExt = ext
 
@@ -279,27 +224,26 @@ final class LibraryStore: ObservableObject {
             DiagLog.log("匯入失敗：檔案內容為空，檔名：\(fileName)")
             throw LibraryError.emptyFile
         }
-
         let id = UUID()
         let storedFileName = "\(id.uuidString).txt"
         let rawTitle = (fileName as NSString).deletingPathExtension
         let trimmedTitle = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = trimmedTitle.isEmpty ? "未命名" : rawTitle
+        let title = trimmedTitle.isEmpty ? fileName : rawTitle
 
         try createBooksDirectoryIfNeeded()
 
         let targetURL = booksDirectory.appendingPathComponent(storedFileName)
         guard let textData = text.data(using: .utf8) else {
-            DiagLog.log("匯入失敗：無法將內容轉為 UTF-8，檔名：\(fileName)")
+            DiagLog.log("[Import] 失敗：無法將內容轉為 UTF-8，檔名：\(fileName)")
             throw LibraryError.ioFailed("無法將內容轉為 UTF-8")
         }
 
         do {
             try textData.write(to: targetURL, options: .atomic)
-            DiagLog.log("已寫入書本檔案：\(storedFileName)，字元數：\(text.count)")
+            DiagLog.log("[Import] 已寫入書本檔案：\(storedFileName)，字元數：\(text.count)")
         } catch {
             let nsError = error as NSError
-            DiagLog.log("寫入書本檔案失敗：\(storedFileName)，domain：\(nsError.domain)，code：\(nsError.code)，原因：\(nsError.localizedDescription)")
+            DiagLog.log("[Import] 寫入書本檔案失敗 \(storedFileName) domain=\(nsError.domain) code=\(nsError.code) 原因：\(nsError.localizedDescription)")
             throw LibraryError.ioFailed("無法寫入書本檔案（\(nsError.domain) \(nsError.code)）：\(nsError.localizedDescription)")
         }
 
@@ -316,14 +260,47 @@ final class LibraryStore: ObservableObject {
             bookmarks: []
         )
 
-        textCache[book.id] = text
-        books.append(book)
-        DiagLog.log("匯入成功 append 後書籍數：\(books.count)")
-        saveNow()
-
-        DiagLog.log("匯入成功：\(book.title)，書籍 ID：\(book.id.uuidString)")
-        return book
+        DiagLog.log("[Import] prepare 完成：\(book.title)，ID \(book.id.uuidString)")
+        return PreparedImport(book: book, text: text)
     }
+
+    /// 主執行緒：把 prepared 書加入書架（不存檔，呼叫端統一 saveNow）。
+    func commitPreparedImport(_ prepared: PreparedImport) {
+        guard Thread.isMainThread else {
+            DiagLog.log("[Import] commit 不在主執行緒，轉回主執行緒：\(prepared.book.title)")
+            DispatchQueue.main.async { [weak self] in
+                self?.commitPreparedImport(prepared)
+            }
+            return
+        }
+        textCache[prepared.book.id] = prepared.text
+        books.append(prepared.book)
+        DiagLog.log("[Import] commit 完成：\(prepared.book.title)，書架共 \(books.count) 本")
+    }
+
+    /// 相容入口（Wi-Fi 傳書，主執行緒呼叫）。
+    func importData(_ data: Data, fileName: String) throws -> Book {
+        let prepared = try prepareImportData(data, fileName: fileName)
+        commitPreparedImport(prepared)
+        saveNow()
+        return prepared.book
+    }
+
+    /// 相容入口（onOpenURL 分享開啟，主執行緒呼叫）。
+    func importFile(url: URL) throws -> Book {
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessing {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        DiagLog.log("[Import] importFile（分享開啟）：\(url.lastPathComponent)")
+        let prepared = try prepareImportFile(url: url)
+        commitPreparedImport(prepared)
+        saveNow()
+        return prepared.book
+    }
+
 
     func delete(_ book: Book) {
         if !book.fileName.isEmpty {
@@ -453,6 +430,7 @@ final class LibraryStore: ObservableObject {
             offset = min(offset, books[index].totalChars)
         }
 
+        guard books[index].charOffset != offset else { return }
         books[index].charOffset = offset
         books[index].lastReadAt = Date()
         scheduleSave()
@@ -523,7 +501,11 @@ final class LibraryStore: ObservableObject {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(payload)
+            if data == lastSavedData {
+                return
+            }
             try data.write(to: libraryURL, options: .atomic)
+            lastSavedData = data
             DiagLog.log("已儲存 library.json：\(libraryURL.path)，位元組數：\(data.count)，書籍數：\(books.count)，資料夾數：\(extraFolders.count)")
         } catch {
             let nsError = error as NSError

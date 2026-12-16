@@ -80,6 +80,7 @@ struct LibraryView: View {
     @State private var searchText = ""
     @State private var selectedFolder: String?
     @State private var showImporter = false
+    @State private var isImporting = false
     @State private var showWiFi = false
     @State private var activeAlert: LibraryAlert?
     @State private var renameText = ""
@@ -111,10 +112,25 @@ struct LibraryView: View {
             .sheet(isPresented: $showWiFi) {
                 WiFiSheet(store: store)
             }
-            .fileImporter(isPresented: $showImporter,
-                          allowedContentTypes: allowedTypes,
-                          allowsMultipleSelection: true) { result in
-                handleImport(result)
+            .sheet(isPresented: $showImporter) {
+                DocumentPicker(
+                    contentTypes: allowedTypes,
+                    onPick: { urls in
+                        DiagLog.log("[Import] picker onPick，\(urls.count) 個檔案")
+                        showImporter = false
+                        startImport(urls: urls)
+                    },
+                    onCancel: {
+                        DiagLog.log("[Import] picker 已取消")
+                        showImporter = false
+                    }
+                )
+                .onAppear { DiagLog.log("[Import] picker sheet 已開啟（asCopy）") }
+            }
+            .overlay {
+                if isImporting {
+                    importingOverlay
+                }
             }
             .alert(alertTitle,
                    isPresented: alertBinding,
@@ -193,6 +209,7 @@ struct LibraryView: View {
             .accessibilityLabel("新增資料夾")
 
             Button {
+                DiagLog.log("[Import] 點匯入按鈕（header）")
                 showImporter = true
             } label: {
                 iconTile("square.and.arrow.down")
@@ -429,6 +446,7 @@ struct LibraryView: View {
                 .buttonStyle(.plain)
             } else {
                 Button {
+                    DiagLog.log("[Import] 點匯入按鈕（空狀態）")
                     showImporter = true
                 } label: {
                     capsuleLabel("匯入書籍", systemImage: "plus.circle.fill")
@@ -556,52 +574,71 @@ struct LibraryView: View {
         return types.filter { seen.insert($0.identifier).inserted }
     }
 
-    private func handleImport(_ result: Result<[URL], Error>) {
-        switch result {
-        case .failure(let error):
-            DiagLog.log("[Library] fileImporter failure：\(error.localizedDescription)")
-            presentAlertAfterImport(.importFailed(error.localizedDescription))
+    private func startImport(urls: [URL]) {
+        guard !urls.isEmpty else {
+            DiagLog.log("[Import] startImport 收到 0 個 URL")
+            presentAlertAfterImport(.importFailed("沒有收到任何檔案。"))
+            return
+        }
+        let names = urls.map { $0.lastPathComponent }.joined(separator: ", ")
+        DiagLog.log("[Import] startImport 開始，\(urls.count) 個檔案：\(names)")
+        isImporting = true
+        let store = self.store
 
-        case .success(let urls):
-            DiagLog.log("[Library] fileImporter success，收到 \(urls.count) 個 URL")
-            let names = urls.map { $0.lastPathComponent }.joined(separator: ", ")
-            DiagLog.log("[Library] 檔案：\(names)")
-
-            guard !urls.isEmpty else {
-                presentAlertAfterImport(.importFailed("沒有收到任何檔案。"))
-                return
-            }
-
-            var successCount = 0
+        DispatchQueue.global(qos: .userInitiated).async {
+            var prepared: [LibraryStore.PreparedImport] = []
             var failures: [String] = []
 
             for url in urls {
                 do {
-                    _ = try store.importFile(url: url)
-                    successCount += 1
+                    prepared.append(try store.prepareImportFile(url: url))
                 } catch {
-                    DiagLog.log("[Library] 匯入失敗 \(url.lastPathComponent)：\(error.localizedDescription)")
+                    DiagLog.log("[Import] prepare 失敗 \(url.lastPathComponent)：\(error.localizedDescription)")
                     failures.append("\(url.lastPathComponent)：\(error.localizedDescription)")
                 }
             }
 
-            store.saveNow()
+            DispatchQueue.main.async {
+                for item in prepared {
+                    store.commitPreparedImport(item)
+                }
+                if !prepared.isEmpty {
+                    store.saveNow()
+                    self.selectedFolder = nil
+                    self.searchText = ""
+                }
+                self.isImporting = false
+                DiagLog.log("[Import] 匯入完成，成功 \(prepared.count) 本，失敗 \(failures.count) 本，書架共 \(store.books.count) 本")
 
-            if successCount > 0 {
-                selectedFolder = nil
-                searchText = ""
-            }
-
-            DiagLog.log("[Library] 匯入完成，成功 \(successCount) 本，失敗 \(failures.count) 本，書架共 \(store.books.count) 本")
-
-            if failures.isEmpty {
-                presentAlertAfterImport(.importSummary("成功匯入 \(successCount) 本書。"))
-            } else if successCount > 0 {
-                presentAlertAfterImport(.importSummary("成功 \(successCount) 本，失敗 \(failures.count) 本。\n" + failures.joined(separator: "\n")))
-            } else {
-                presentAlertAfterImport(.importFailed(failures.joined(separator: "\n")))
+                if failures.isEmpty {
+                    self.presentAlertAfterImport(.importSummary("成功匯入 \(prepared.count) 本書。"))
+                } else if !prepared.isEmpty {
+                    self.presentAlertAfterImport(.importSummary("成功 \(prepared.count) 本，失敗 \(failures.count) 本。\n" + failures.joined(separator: "\n")))
+                } else {
+                    self.presentAlertAfterImport(.importFailed(failures.joined(separator: "\n")))
+                }
             }
         }
+    }
+
+    private var importingOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.18)
+                .ignoresSafeArea()
+            VStack(spacing: 12) {
+                ProgressView()
+                    .tint(LibraryPalette.purple)
+                Text("匯入中…")
+                    .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                    .foregroundColor(LibraryPalette.ink)
+            }
+            .padding(.horizontal, 28)
+            .padding(.vertical, 22)
+            .background(LibraryPalette.softPink)
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .shadow(color: LibraryPalette.purple.opacity(0.2), radius: 12, x: 0, y: 4)
+        }
+        .contentShape(Rectangle())
     }
 
     private func presentAlertAfterImport(_ alert: LibraryAlert) {
@@ -844,10 +881,12 @@ private struct WiFiSheet: View {
                     status = "接收「\(fileName)」失敗：\(error.localizedDescription)"
                 }
             }
+            DiagLog.log("[WiFi] 進入 Wi-Fi 傳書頁，啟動伺服器")
             server.start()
             status = "等待檔案上傳…"
         }
         .onDisappear {
+            DiagLog.log("[WiFi] 離開 Wi-Fi 傳書頁，停止伺服器")
             server.stop()
         }
     }
@@ -1014,6 +1053,50 @@ struct LogView: View {
         }
         .onAppear {
             logText = DiagLog.read()
+        }
+    }
+}
+
+// MARK: - 文件選擇器（UIDocumentPicker asCopy，取代 .fileImporter）
+
+private struct DocumentPicker: UIViewControllerRepresentable {
+    let contentTypes: [UTType]
+    let onPick: ([URL]) -> Void
+    let onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick, onCancel: onCancel)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        DiagLog.log("[Picker] 建立 UIDocumentPicker asCopy=true，types=\(contentTypes.map { $0.identifier }.joined(separator: ","))")
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: true)
+        picker.allowsMultipleSelection = true
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {
+    }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        private let onPick: ([URL]) -> Void
+        private let onCancel: () -> Void
+
+        init(onPick: @escaping ([URL]) -> Void, onCancel: @escaping () -> Void) {
+            self.onPick = onPick
+            self.onCancel = onCancel
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            let names = urls.map { $0.lastPathComponent }.joined(separator: ", ")
+            DiagLog.log("[Picker] didPickDocumentsAt，\(urls.count) 個檔案：\(names)")
+            onPick(urls)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            DiagLog.log("[Picker] documentPickerWasCancelled")
+            onCancel()
         }
     }
 }
