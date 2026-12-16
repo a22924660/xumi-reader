@@ -1,0 +1,26 @@
+name: XumiReader
+options:
+  bundleIdPrefix: cc.rurudo
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+targets:
+  XumiReader:
+    type: application
+    platform: iOS
+    sources:
+      - XumiReader
+    info:
+      path: XumiReader/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: cc.rurudo.xumireader
+        PRODUCT_NAME: XumiReader
+        INFOPLIST_FILE: XumiReader/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO

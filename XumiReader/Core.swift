@@ -1,0 +1,620 @@
+import Foundation
+import Compression
+
+// MARK: - 1) 文字編碼偵測與解碼
+
+enum TextDecode {
+
+    private static let gb18030Encoding: String.Encoding = String.Encoding(
+        rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+
+    private static let big5Encoding: String.Encoding = String.Encoding(
+        rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.big5.rawValue)))
+
+    static func decode(_ data: Data) -> (text: String, encodingName: String)? {
+        guard !data.isEmpty else { return ("", "UTF-8") }
+
+        // 1. BOM 優先判斷
+        if data.count >= 3, byte(data, 0) == 0xEF, byte(data, 1) == 0xBB, byte(data, 2) == 0xBF {
+            let body = data.subdata(in: (data.startIndex + 3)..<data.endIndex)
+            if let s = String(data: body, encoding: .utf8) {
+                return (normalizeNewlines(stripBOM(s)), "UTF-8")
+            }
+        }
+        if data.count >= 2 {
+            let b0 = byte(data, 0)
+            let b1 = byte(data, 1)
+            if b0 == 0xFF && b1 == 0xFE {
+                let body = data.subdata(in: (data.startIndex + 2)..<data.endIndex)
+                if let s = decodeUTF16(body, littleEndian: true) {
+                    return (normalizeNewlines(stripBOM(s)), "UTF-16LE")
+                }
+            } else if b0 == 0xFE && b1 == 0xFF {
+                let body = data.subdata(in: (data.startIndex + 2)..<data.endIndex)
+                if let s = decodeUTF16(body, littleEndian: false) {
+                    return (normalizeNewlines(stripBOM(s)), "UTF-16BE")
+                }
+            }
+        }
+
+        // 2. 無 BOM：依序嘗試並以品質分數挑選
+        var best: (text: String, name: String, score: Int)? = nil
+
+        func consider(_ text: String?, _ name: String) {
+            guard let t = text, !t.isEmpty else { return }
+            let sc = badScore(t)
+            if let b = best {
+                if sc < b.score { best = (t, name, sc) }
+            } else {
+                best = (t, name, sc)
+            }
+        }
+
+        if let s = String(data: data, encoding: .utf8) {
+            let sc = badScore(s)
+            if sc == 0 { return (normalizeNewlines(stripBOM(s)), "UTF-8") }
+            consider(s, "UTF-8")
+        }
+        consider(String(data: data, encoding: gb18030Encoding), "GB18030")
+        consider(String(data: data, encoding: big5Encoding), "Big5")
+        consider(decodeUTF16(data, littleEndian: true), "UTF-16LE")
+        consider(decodeUTF16(data, littleEndian: false), "UTF-16BE")
+
+        guard let b = best else { return nil }
+        let scalarCount = max(1, b.text.unicodeScalars.count)
+        // 壞字元比例過高視為解碼失敗
+        if b.score > 0 && b.score * 100 > scalarCount { return nil }
+        return (normalizeNewlines(stripBOM(b.text)), b.name)
+    }
+
+    // MARK: 內部工具
+
+    private static func byte(_ d: Data, _ offset: Int) -> UInt8 {
+        guard offset >= 0 else { return 0 }
+        let i = d.startIndex + offset
+        guard i >= d.startIndex, i < d.endIndex else { return 0 }
+        return d[i]
+    }
+
+    private static func stripBOM(_ s: String) -> String {
+        if s.hasPrefix("\u{FEFF}") { return String(s.dropFirst()) }
+        return s
+    }
+
+    private static func normalizeNewlines(_ s: String) -> String {
+        guard s.contains("\r") else { return s }
+        return s
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+    }
+
+    private static func decodeUTF16(_ data: Data, littleEndian: Bool) -> String? {
+        guard !data.isEmpty else { return nil }
+        var body = data
+        if body.count % 2 != 0 {
+            body = body.subdata(in: body.startIndex..<(body.startIndex + body.count - 1))
+        }
+        guard !body.isEmpty else { return nil }
+        return String(data: body, encoding: littleEndian ? .utf16LittleEndian : .utf16BigEndian)
+    }
+
+    private static func badScore(_ s: String) -> Int {
+        var bad = 0
+        for u in s.unicodeScalars {
+            let v = u.value
+            if v == 0xFFFD {
+                bad += 5
+            } else if v < 0x20 {
+                if v != 0x0A && v != 0x0D && v != 0x09 { bad += 5 }
+            } else if v == 0x7F {
+                bad += 1
+            } else if v >= 0x80 && v <= 0x9F {
+                bad += 2
+            } else if v >= 0xE000 && v <= 0xF8FF {
+                bad += 2
+            }
+        }
+        return bad
+    }
+}
+
+// MARK: - 2) 簡轉繁
+
+enum ChineseConvert {
+
+    private static let chunkSize = 20000
+
+    static func toTraditional(_ s: String) -> String {
+        guard !s.isEmpty else { return s }
+        var result = ""
+        result.reserveCapacity(s.count)
+        var idx = s.startIndex
+        while idx < s.endIndex {
+            let end = s.index(idx, offsetBy: chunkSize, limitedBy: s.endIndex) ?? s.endIndex
+            result += transformChunk(String(s[idx..<end]))
+            idx = end
+        }
+        return result
+    }
+
+    private static func transformChunk(_ chunk: String) -> String {
+        let mutable = NSMutableString(string: chunk)
+        let ok = CFStringTransform(mutable as CFMutableString, nil, "Hans-Hant" as CFString, false)
+        return ok ? (mutable as String) : chunk
+    }
+}
+
+// MARK: - 3) 章節切分
+
+struct Chapter: Identifiable, Equatable {
+    let index: Int
+    let title: String
+    let start: Int
+
+    var id: Int { index }
+}
+
+enum ChapterSplitter {
+
+    private static let titleRegex: NSRegularExpression? = {
+        let pattern = "^(?:第[0-9０-９零一二三四五六七八九十百千萬万两兩]{1,12}[章節节回卷部篇集話话].*"
+            + "|楔子.*|序章.*|序言.*|前言.*|引子.*|尾聲.*|尾声.*|後記.*|后记.*|番外.*"
+            + "|終章.*|终章.*|大結局.*|大结局.*)$"
+        return try? NSRegularExpression(pattern: pattern)
+    }()
+
+    static func split(_ text: String) -> [Chapter] {
+        guard !text.isEmpty else { return [Chapter(index: 0, title: "全文", start: 0)] }
+
+        var chapters: [Chapter] = []
+        var offset = 0
+
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let raw = String(line)
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isTitle(trimmed) {
+                if chapters.isEmpty && offset > 0 {
+                    let prefix = String(text.prefix(offset))
+                    if !prefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        chapters.append(Chapter(index: 0, title: "開始", start: 0))
+                    }
+                }
+                chapters.append(Chapter(index: chapters.count, title: trimmed, start: offset))
+            }
+            offset += raw.count + 1
+        }
+
+        if chapters.isEmpty { return [Chapter(index: 0, title: "全文", start: 0)] }
+        return chapters
+    }
+
+    private static func isTitle(_ s: String) -> Bool {
+        guard !s.isEmpty, s.count <= 40 else { return false }
+        guard let re = titleRegex else { return false }
+        let range = NSRange(s.startIndex..<s.endIndex, in: s)
+        guard let m = re.firstMatch(in: s, options: [], range: range) else { return false }
+        return m.range == range
+    }
+}
+
+// MARK: - 4) EPUB 解析
+
+enum EPUBError: Error, LocalizedError {
+    case notZip
+    case missingContainer
+    case missingOPF
+    case emptyContent
+    case unsupportedCompression(Int)
+
+    var errorDescription: String? {
+        switch self {
+        case .notZip:
+            return "檔案不是有效的 ZIP 壓縮檔，無法解析。"
+        case .missingContainer:
+            return "找不到或無法解析 META-INF/container.xml。"
+        case .missingOPF:
+            return "找不到或無法解析 OPF 內容清單檔。"
+        case .emptyContent:
+            return "電子書內容為空，沒有可顯示的文字。"
+        case .unsupportedCompression(let method):
+            return "不支援的壓縮方式（method = \(method)）。"
+        }
+    }
+}
+
+enum EPUBParser {
+
+    private static let maxUncompressedSize = 200 * 1024 * 1024
+
+    private struct ZipEntry {
+        let name: String
+        let method: Int
+        let compressedSize: Int
+        let uncompressedSize: Int
+        let localOffset: Int
+    }
+
+    private struct ManifestItem {
+        let id: String
+        let href: String
+        let mediaType: String
+    }
+
+    static func extractText(_ data: Data) throws -> String {
+        let entries = try centralDirectory(data)
+        guard !entries.isEmpty else { throw EPUBError.notZip }
+
+        guard let containerEntry = lookup(entries, "META-INF/container.xml") else {
+            throw EPUBError.missingContainer
+        }
+        let containerData = try payload(of: containerEntry, in: data)
+        guard let containerXML = decodeXML(containerData) else { throw EPUBError.missingContainer }
+        guard let rootPathRaw = rootfilePath(in: containerXML) else { throw EPUBError.missingContainer }
+
+        let opfPath = resolvePath(rootPathRaw, baseDir: "")
+        guard let opfEntry = lookup(entries, opfPath) else { throw EPUBError.missingOPF }
+        let opfData = try payload(of: opfEntry, in: data)
+        guard let opfXML = decodeXML(opfData) else { throw EPUBError.missingOPF }
+
+        let parsed = parseOPF(opfXML)
+        guard !parsed.manifest.isEmpty else { throw EPUBError.missingOPF }
+
+        let baseDir = directoryPath(of: opfPath)
+        var spineIDs = parsed.spine
+        if spineIDs.isEmpty { spineIDs = parsed.manifest.keys.sorted() }
+
+        var parts: [String] = []
+        for idref in spineIDs {
+            guard let item = parsed.manifest[idref] else { continue }
+            let path = resolvePath(item.href, baseDir: baseDir)
+            guard let entry = lookup(entries, path) else { continue }
+            let raw = try payload(of: entry, in: data)
+            guard let html = decodeXML(raw) else { continue }
+            let text = cleanText(htmlToText(html))
+            if !text.isEmpty { parts.append(text) }
+        }
+
+        var result = parts.joined(separator: "\n\n")
+        result = result
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !result.isEmpty else { throw EPUBError.emptyContent }
+        return result
+    }
+
+    // MARK: ZIP 中央目錄
+
+    private static func endOfCentralDirectory(_ data: Data) -> Int? {
+        guard data.count >= 22 else { return nil }
+        let lowest = max(0, data.count - (22 + 65535))
+        var i = data.count - 22
+        while i >= lowest {
+            if u32(data, i) == 0x06054b50 { return i }
+            i -= 1
+        }
+        return nil
+    }
+
+    private static func centralDirectory(_ data: Data) throws -> [String: ZipEntry] {
+        guard let eocd = endOfCentralDirectory(data) else { throw EPUBError.notZip }
+        guard let total = u16(data, eocd + 10),
+              let cdSize = u32(data, eocd + 12),
+              let cdOffset = u32(data, eocd + 16) else { throw EPUBError.notZip }
+
+        let end = min(Int(cdOffset) + Int(cdSize), data.count)
+        var p = Int(cdOffset)
+        var result: [String: ZipEntry] = [:]
+        var count = 0
+        let totalCount = Int(total)
+
+        while p + 46 <= end && count < totalCount {
+            guard u32(data, p) == 0x02014b50 else { break }
+            guard let method = u16(data, p + 10),
+                  let compSize = u32(data, p + 20),
+                  let uncompSize = u32(data, p + 24),
+                  let nameLen = u16(data, p + 28),
+                  let extraLen = u16(data, p + 30),
+                  let commentLen = u16(data, p + 32),
+                  let localOffset = u32(data, p + 42) else { break }
+
+            let nameStart = p + 46
+            let nameEnd = nameStart + Int(nameLen)
+            guard nameEnd <= data.count else { break }
+
+            let nameData = data.subdata(in: (data.startIndex + nameStart)..<(data.startIndex + nameEnd))
+            let name = String(data: nameData, encoding: .utf8)
+                ?? String(data: nameData, encoding: .isoLatin1)
+                ?? ""
+
+            if !name.isEmpty {
+                result[name] = ZipEntry(name: name,
+                                        method: Int(method),
+                                        compressedSize: Int(compSize),
+                                        uncompressedSize: Int(uncompSize),
+                                        localOffset: Int(localOffset))
+            }
+            p = nameEnd + Int(extraLen) + Int(commentLen)
+            count += 1
+        }
+        return result
+    }
+
+    private static func payload(of entry: ZipEntry, in data: Data) throws -> Data {
+        let lh = entry.localOffset
+        guard lh >= 0, let sig = u32(data, lh), sig == 0x04034b50,
+              let nameLen = u16(data, lh + 26),
+              let extraLen = u16(data, lh + 28) else { throw EPUBError.notZip }
+
+        let start = lh + 30 + Int(nameLen) + Int(extraLen)
+        let size = entry.compressedSize
+        guard start >= 0, size >= 0, start + size <= data.count else { throw EPUBError.notZip }
+
+        let raw = data.subdata(in: (data.startIndex + start)..<(data.startIndex + start + size))
+        switch entry.method {
+        case 0:
+            return raw
+        case 8:
+            return inflate(raw, expectedSize: entry.uncompressedSize)
+        default:
+            throw EPUBError.unsupportedCompression(entry.method)
+        }
+    }
+
+    private static func inflate(_ src: Data, expectedSize: Int) -> Data {
+        let srcBytes = [UInt8](src)
+        guard !srcBytes.isEmpty else { return Data() }
+
+        var capacity = expectedSize
+        if capacity <= 0 { capacity = max(64 * 1024, srcBytes.count * 4) }
+        capacity = min(max(capacity, 1024), maxUncompressedSize)
+
+        while true {
+            var dst = [UInt8](repeating: 0, count: capacity)
+            let written = dst.withUnsafeMutableBufferPointer { dstBuf -> Int in
+                srcBytes.withUnsafeBufferPointer { srcBuf -> Int in
+                    guard let d = dstBuf.baseAddress, let s = srcBuf.baseAddress else { return 0 }
+                    return compression_decode_buffer(d, capacity, s, srcBytes.count, nil, COMPRESSION_ZLIB)
+                }
+            }
+            if written <= 0 { return Data() }
+            if written < capacity { return Data(dst[0..<written]) }
+            if capacity >= maxUncompressedSize { return Data(dst[0..<written]) }
+            capacity = min(maxUncompressedSize, capacity * 2)
+        }
+    }
+
+    // MARK: 位元組讀取（bounds check）
+
+    private static func u16(_ d: Data, _ offset: Int) -> UInt16? {
+        guard offset >= 0, d.count >= 2 else { return nil }
+        let i = d.startIndex + offset
+        guard i >= d.startIndex, i + 1 < d.endIndex else { return nil }
+        return UInt16(d[i]) | (UInt16(d[i + 1]) << 8)
+    }
+
+    private static func u32(_ d: Data, _ offset: Int) -> UInt32? {
+        guard offset >= 0, d.count >= 4 else { return nil }
+        let i = d.startIndex + offset
+        guard i >= d.startIndex, i + 3 < d.endIndex else { return nil }
+        var v: UInt32 = 0
+        for k in 0..<4 { v |= UInt32(d[i + k]) << (8 * UInt32(k)) }
+        return v
+    }
+
+    // MARK: 路徑與查找
+
+    private static func lookup(_ entries: [String: ZipEntry], _ name: String) -> ZipEntry? {
+        if let e = entries[name] { return e }
+        let decoded = name.removingPercentEncoding ?? name
+        if let e = entries[decoded] { return e }
+
+        let target = decoded.lowercased()
+        for (key, value) in entries {
+            let k = (key.removingPercentEncoding ?? key).lowercased()
+            if k == target { return value }
+        }
+        let trimmed = target.hasPrefix("/") ? String(target.dropFirst()) : target
+        for (key, value) in entries {
+            let k = (key.removingPercentEncoding ?? key).lowercased()
+            if k == trimmed || k.hasSuffix("/" + trimmed) { return value }
+        }
+        return nil
+    }
+
+    private static func resolvePath(_ href: String, baseDir: String) -> String {
+        var h = href
+        if let hash = h.firstIndex(of: "#") { h = String(h[h.startIndex..<hash]) }
+        if let q = h.firstIndex(of: "?") { h = String(h[h.startIndex..<q]) }
+        if let d = h.removingPercentEncoding { h = d }
+        if h.hasPrefix("/") { h.removeFirst() }
+
+        var comps: [String] = baseDir.isEmpty ? [] : baseDir.split(separator: "/").map(String.init)
+        for seg in h.split(separator: "/", omittingEmptySubsequences: false) {
+            let s = String(seg)
+            if s.isEmpty || s == "." { continue }
+            if s == ".." {
+                if !comps.isEmpty { comps.removeLast() }
+            } else {
+                comps.append(s)
+            }
+        }
+        return comps.joined(separator: "/")
+    }
+
+    private static func directoryPath(of path: String) -> String {
+        guard let i = path.lastIndex(of: "/") else { return "" }
+        return String(path[path.startIndex..<i])
+    }
+
+    // MARK: container.xml / OPF
+
+    private static func decodeXML(_ d: Data) -> String? {
+        if let s = String(data: d, encoding: .utf8) { return s }
+        if let s = String(data: d, encoding: .isoLatin1) { return s }
+        if let s = String(data: d, encoding: .windowsCP1252) { return s }
+        if let s = TextDecode.decode(d)?.text { return s }
+        return nil
+    }
+
+    private static func rootfilePath(in xml: String) -> String? {
+        let pattern = "<rootfile\\b[^>]*full-path\\s*=\\s*(\"[^\"]*\"|'[^']*')"
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+        let ns = xml as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        guard let m = re.firstMatch(in: xml, options: [], range: full), m.numberOfRanges >= 2 else { return nil }
+        var v = ns.substring(with: m.range(at: 1))
+        if v.count >= 2 { v = String(v.dropFirst().dropLast()) }
+        return v.isEmpty ? nil : v
+    }
+
+    private static func attribute(_ tag: String, _ name: String) -> String? {
+        let pattern = "\\b" + NSRegularExpression.escapedPattern(for: name) + "\\s*=\\s*(\"[^\"]*\"|'[^']*')"
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+        let ns = tag as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        guard let m = re.firstMatch(in: tag, options: [], range: full), m.numberOfRanges >= 2 else { return nil }
+        var v = ns.substring(with: m.range(at: 1))
+        if v.count >= 2 { v = String(v.dropFirst().dropLast()) }
+        return v
+    }
+
+    private static func parseOPF(_ xml: String) -> (manifest: [String: ManifestItem], spine: [String]) {
+        var manifest: [String: ManifestItem] = [:]
+        var spine: [String] = []
+        let ns = xml as NSString
+        let full = NSRange(location: 0, length: ns.length)
+
+        if let re = try? NSRegularExpression(pattern: "<item\\b[^>]*>", options: [.caseInsensitive]) {
+            for m in re.matches(in: xml, options: [], range: full) {
+                let tag = ns.substring(with: m.range)
+                guard let id = attribute(tag, "id"), let href = attribute(tag, "href") else { continue }
+                let mediaType = attribute(tag, "media-type") ?? ""
+                manifest[id] = ManifestItem(id: id, href: href, mediaType: mediaType)
+            }
+        }
+        if let re = try? NSRegularExpression(pattern: "<itemref\\b[^>]*>", options: [.caseInsensitive]) {
+            for m in re.matches(in: xml, options: [], range: full) {
+                let tag = ns.substring(with: m.range)
+                guard let idref = attribute(tag, "idref") else { continue }
+                spine.append(idref)
+            }
+        }
+        return (manifest, spine)
+    }
+
+    // MARK: HTML 轉純文字
+
+    private static func htmlToText(_ html: String) -> String {
+        var s = html
+        s = s.replacingOccurrences(of: "(?s)<!--.*?-->", with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: "(?is)<script\\b[^>]*>.*?</script\\s*>", with: "\n", options: .regularExpression)
+        s = s.replacingOccurrences(of: "(?is)<style\\b[^>]*>.*?</style\\s*>", with: "\n", options: .regularExpression)
+        s = s.replacingOccurrences(of: "(?is)<head\\b[^>]*>.*?</head\\s*>", with: "\n", options: .regularExpression)
+        s = s.replacingOccurrences(
+            of: "(?i)</?(?:p|div|br|h[1-6]|li|tr|td|th|table|thead|tbody|ul|ol|dl|dt|dd|section|article|header|footer|blockquote|pre|hr|figure|figcaption|aside|nav|main)\\b[^>]*>",
+            with: "\n",
+            options: .regularExpression)
+        s = s.replacingOccurrences(of: "(?s)<[^>]*>", with: "", options: .regularExpression)
+        s = decodeEntities(s)
+        return s
+    }
+
+    private static let entityRegex: NSRegularExpression? =
+        try? NSRegularExpression(pattern: "&(#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,31});")
+
+    private static func decodeEntities(_ s: String) -> String {
+        guard s.contains("&"), let re = entityRegex else { return s }
+        let ns = s as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        let matches = re.matches(in: s, options: [], range: full)
+        guard !matches.isEmpty else { return s }
+
+        var out = ""
+        var last = s.startIndex
+        for m in matches {
+            guard m.numberOfRanges >= 2,
+                  let whole = Range(m.range, in: s),
+                  let inner = Range(m.range(at: 1), in: s) else { continue }
+            out += String(s[last..<whole.lowerBound])
+            let name = String(s[inner])
+            if let value = entityValue(name) {
+                out += value
+            } else {
+                out += String(s[whole])
+            }
+            last = whole.upperBound
+        }
+        out += String(s[last...])
+        return out
+    }
+
+    private static func entityValue(_ name: String) -> String? {
+        if name.hasPrefix("#") {
+            let body = String(name.dropFirst())
+            var value: UInt32? = nil
+            if body.hasPrefix("x") || body.hasPrefix("X") {
+                value = UInt32(body.dropFirst(), radix: 16)
+            } else {
+                value = UInt32(body, radix: 10)
+            }
+            guard let v = value, v != 0, !(v >= 0xD800 && v <= 0xDFFF), let scalar = UnicodeScalar(v) else { return nil }
+            return String(Character(scalar))
+        }
+        switch name.lowercased() {
+        case "amp": return "&"
+        case "lt": return "<"
+        case "gt": return ">"
+        case "quot": return "\""
+        case "apos": return "'"
+        case "nbsp": return "\u{00A0}"
+        case "mdash": return "—"
+        case "ndash": return "–"
+        case "hellip": return "…"
+        case "ldquo": return "“"
+        case "rdquo": return "”"
+        case "lsquo": return "‘"
+        case "rsquo": return "’"
+        case "middot": return "·"
+        case "bull": return "•"
+        case "copy": return "©"
+        case "reg": return "®"
+        case "trade": return "™"
+        case "times": return "×"
+        case "divide": return "÷"
+        case "deg": return "°"
+        case "laquo": return "«"
+        case "raquo": return "»"
+        case "sect": return "§"
+        case "para": return "¶"
+        case "dagger": return "†"
+        case "euro": return "€"
+        case "pound": return "£"
+        case "yen": return "¥"
+        case "cent": return "¢"
+        case "ensp": return " "
+        case "emsp": return " "
+        case "thinsp": return " "
+        case "shy": return ""
+        default: return nil
+        }
+    }
+
+    private static func cleanText(_ s: String) -> String {
+        var lines: [String] = []
+        for raw in s.split(separator: "\n", omittingEmptySubsequences: false) {
+            var line = String(raw)
+            line = line.replacingOccurrences(of: "\u{00A0}", with: " ")
+            line = line.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty {
+                if lines.last?.isEmpty == true { continue }
+                lines.append("")
+            } else {
+                lines.append(line)
+            }
+        }
+        return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
