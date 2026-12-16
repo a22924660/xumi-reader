@@ -41,6 +41,12 @@ struct ReaderView: View {
     @State private var searchRan = false
 
     @State private var speechBase = 0
+    @State private var loadToken = UUID()
+    @State private var loadStarted = false
+    @State private var convertedCache: [Int: String] = [:]
+    @State private var chapterParagraphs: [String] = []
+    @State private var displayPageText: String = ""
+    @State private var pageTextCache: [String: String] = [:]
 
     // MARK: - 衍生資料
 
@@ -77,7 +83,7 @@ struct ReaderView: View {
         return "第 \(pageIndex + 1) / \(pageRanges.count) 頁"
     }
 
-    private var pageText: String {
+    private var rawPageText: String {
         guard pageRanges.indices.contains(pageIndex) else { return "" }
         let range = pageRanges[pageIndex]
         let low = max(0, min(chars.count, range.lowerBound))
@@ -105,6 +111,12 @@ struct ReaderView: View {
         .foregroundColor(theme.fg)
         .onAppear { start() }
         .onDisappear { finish() }
+        .onChange(of: settings.convertTraditional) { _ in
+            convertedCache.removeAll()
+            pageTextCache.removeAll()
+            refreshChapterDisplay()
+            refreshPageText()
+        }
         .sheet(isPresented: $showTOC) { tocSheet.presentationDetents([.medium, .large]).presentationDragIndicator(.visible) }
         .sheet(isPresented: $showBookmarks) { bookmarkSheet.presentationDetents([.medium, .large]).presentationDragIndicator(.visible) }
         .sheet(isPresented: $showSearch) { searchSheet.presentationDetents([.medium, .large]).presentationDragIndicator(.visible) }
@@ -135,57 +147,184 @@ struct ReaderView: View {
     // MARK: - 載入 / 離開
 
     private func start() {
-        guard chars.isEmpty else { return }
+        guard chars.isEmpty, !loadStarted else { return }
+        loadStarted = true
         load()
         setupSpeechProgress()
     }
 
     private func load() {
+        let token = UUID()
+        loadToken = token
         isLoading = true
         loadError = nil
+        convertedCache.removeAll()
+        pageTextCache.removeAll()
 
-        guard let raw = store.text(for: book) else {
-            loadError = "無法讀取《\(book.title)》的內容。\n檔案可能已被移動或刪除，請回到書櫃重新匯入。"
-            isLoading = false
-            DiagLog.log("ReaderView 載入失敗：text(for:) 回傳 nil，bookID=\(book.id)")
-            return
+        let book = self.book
+        let store = self.store
+        let convert = settings.convertTraditional
+        let savedOffset = book.charOffset
+        let loadStart = DispatchTime.now()
+
+        // 讀檔/分章/Array/簡轉繁全部背景執行，主執行緒只顯示 loading 與最後賦值
+        DispatchQueue.global(qos: .userInitiated).async {
+            func ms(_ from: DispatchTime) -> Int {
+                Int(Double(DispatchTime.now().uptimeNanoseconds - from.uptimeNanoseconds) / 1_000_000)
+            }
+            let tRead = DispatchTime.now()
+            guard let raw = store.text(for: book) else {
+                DispatchQueue.main.async {
+                    guard self.loadToken == token else { return }
+                    self.loadError = "無法讀取《\(book.title)》的內容。\n檔案可能已被移動或刪除，請回到書櫃重新匯入。"
+                    self.isLoading = false
+                    DiagLog.log("ReaderView 載入失敗：text(for:) 回傳 nil，bookID=\(book.id)")
+                }
+                return
+            }
+            let readMs = ms(tRead)
+            let byteCount = raw.utf8.count
+
+            guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                DispatchQueue.main.async {
+                    guard self.loadToken == token else { return }
+                    self.loadError = "《\(book.title)》的內容是空的。"
+                    self.isLoading = false
+                    DiagLog.log("ReaderView 載入失敗：內容為空，bookID=\(book.id)")
+                }
+                return
+            }
+
+            let tSplit = DispatchTime.now()
+            let array = Array(raw)
+            var split = ChapterSplitter.split(raw)
+            if split.isEmpty {
+                split = [Chapter(index: 0, title: "全文", start: 0)]
+            }
+            let splitMs = ms(tSplit)
+
+            // 起始章定位（背景二分搜尋，不碰 @State）
+            let target = max(0, min(array.count - 1, savedOffset))
+            var lo = 0
+            var hi = split.count - 1
+            var index = 0
+            while lo <= hi {
+                let mid = (lo + hi) / 2
+                if split[mid].start <= target {
+                    index = mid
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
+            let boundsStart = max(0, min(array.count, split[index].start))
+            let boundsEnd = max(boundsStart,
+                                 min(array.count, index + 1 < split.count ? split[index + 1].start : array.count))
+            let start = max(boundsStart, min(max(boundsStart, boundsEnd - 1), target))
+            let rawChapter = boundsEnd > boundsStart ? String(array[boundsStart..<boundsEnd]) : ""
+
+            // 簡轉繁只轉當前章節，不轉全書
+            let tConvert = DispatchTime.now()
+            let displayChapter = convert ? ChineseConvert.toTraditional(rawChapter) : rawChapter
+            let convertMs = convert ? ms(tConvert) : 0
+            let paragraphs = Self.makeParagraphs(displayChapter)
+            let totalMs = ms(loadStart)
+
+            DispatchQueue.main.async {
+                guard self.loadToken == token else { return }
+                self.chars = array
+                self.chapters = split
+                self.chapterIndex = index
+                self.currentOffset = start
+                self.chapterText = displayChapter
+                self.chapterParagraphs = paragraphs
+                if convert { self.convertedCache[index] = displayChapter }
+                self.isLoading = false
+                DiagLog.log("[開書] \(book.title) 檔案=\(byteCount)bytes 字數=\(array.count) 章數=\(split.count) "
+                    + "讀檔=\(readMs)ms 分章=\(splitMs)ms 轉換當前章=\(convertMs)ms 總計=\(totalMs)ms 起始章=\(index) offset=\(start)")
+            }
         }
+    }
 
-        var text = raw
-        if settings.convertTraditional {
-            text = ChineseConvert.toTraditional(text)
+    /// 捲動模式段落切分：依換行分段，超長段再切塊，讓 LazyVStack 只渲染可視段落
+    private static func makeParagraphs(_ text: String) -> [String] {
+        var result: [String] = []
+        for part in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            var rest = part
+            while rest.count > 1500 {
+                let cut = rest.index(rest.startIndex, offsetBy: 1500)
+                result.append(String(rest[..<cut]))
+                rest = rest[cut...]
+            }
+            if !rest.isEmpty { result.append(String(rest)) }
         }
+        return result.isEmpty ? [""] : result
+    }
 
-        guard !text.isEmpty else {
-            loadError = "《\(book.title)》的內容是空的。"
-            isLoading = false
-            DiagLog.log("ReaderView 載入失敗：內容為空，bookID=\(book.id)")
-            return
-        }
-
-        let array = Array(text)
-        chars = array
-
-        var split = ChapterSplitter.split(text)
-        if split.isEmpty {
-            split = [Chapter(index: 0, title: "全文", start: 0)]
-        }
-        chapters = split
-
-        let target = max(0, min(array.count - 1, book.charOffset))
-        let index = chapterIndexForOffset(target)
-        chapterIndex = index
-
+    /// 當前章顯示文字：簡轉繁只轉當前章並快取，背景轉換、先顯示原文不卡 UI
+    private func refreshChapterDisplay() {
+        guard chapters.indices.contains(chapterIndex), !chars.isEmpty else { return }
+        let index = chapterIndex
         let bounds = chapterBounds(index)
-        let start = max(bounds.0, min(max(bounds.0, bounds.1 - 1), target))
-        currentOffset = start
-        chapterText = bounds.1 > bounds.0 ? String(array[bounds.0..<bounds.1]) : ""
+        let rawChapter = bounds.1 > bounds.0 ? String(chars[bounds.0..<bounds.1]) : ""
+        guard settings.convertTraditional else {
+            chapterText = rawChapter
+            chapterParagraphs = Self.makeParagraphs(rawChapter)
+            return
+        }
+        if let cached = convertedCache[index] {
+            chapterText = cached
+            chapterParagraphs = Self.makeParagraphs(cached)
+            return
+        }
+        chapterText = rawChapter
+        chapterParagraphs = Self.makeParagraphs(rawChapter)
+        let token = loadToken
+        DispatchQueue.global(qos: .userInitiated).async {
+            let converted = ChineseConvert.toTraditional(rawChapter)
+            DispatchQueue.main.async {
+                guard self.loadToken == token else { return }
+                self.convertedCache[index] = converted
+                if self.chapterIndex == index {
+                    self.chapterText = converted
+                    self.chapterParagraphs = Self.makeParagraphs(converted)
+                }
+            }
+        }
+    }
 
-        isLoading = false
-        DiagLog.log("ReaderView 載入完成：\(book.title)，\(array.count) 字，\(split.count) 章，起始章 \(index)，offset \(currentOffset)")
+    /// 翻頁模式當前頁顯示文字（逐頁轉換+快取）
+    private func refreshPageText() {
+        let raw = rawPageText
+        guard settings.convertTraditional, !raw.isEmpty,
+              pageRanges.indices.contains(pageIndex) else {
+            displayPageText = raw
+            return
+        }
+        let range = pageRanges[pageIndex]
+        let key = "\(range.lowerBound)-\(range.upperBound)"
+        if let cached = pageTextCache[key] {
+            displayPageText = cached
+            return
+        }
+        displayPageText = raw
+        let token = loadToken
+        DispatchQueue.global(qos: .userInitiated).async {
+            let converted = ChineseConvert.toTraditional(raw)
+            DispatchQueue.main.async {
+                guard self.loadToken == token else { return }
+                if self.pageTextCache.count > 200 { self.pageTextCache.removeAll() }
+                self.pageTextCache[key] = converted
+                if self.pageRanges.indices.contains(self.pageIndex),
+                   self.pageRanges[self.pageIndex] == range {
+                    self.displayPageText = converted
+                }
+            }
+        }
     }
 
     private func finish() {
+        loadToken = UUID()
         speech.onProgress = nil
         speech.stop()
         if !chars.isEmpty {
@@ -246,7 +385,7 @@ struct ReaderView: View {
         guard chapters.indices.contains(index) else { return }
         chapterIndex = index
         let bounds = chapterBounds(index)
-        chapterText = bounds.1 > bounds.0 ? String(chars[bounds.0..<bounds.1]) : ""
+        refreshChapterDisplay()
 
         let upper = max(bounds.0, bounds.1 - 1)
         let target = offset.map { max(bounds.0, min(upper, $0)) } ?? bounds.0
@@ -273,19 +412,21 @@ struct ReaderView: View {
 
     private var scrollModeView: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                Text(chapterText)
-                    .font(.system(size: fontSizeValue))
-                    .lineSpacing(lineSpacingValue)
-                    .foregroundColor(theme.fg)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, marginValue)
-                    .padding(.top, showToolbar ? 64 : 24)
-                    .onTapGesture {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            showToolbar.toggle()
+            LazyVStack(alignment: .leading, spacing: 14) {
+                ForEach(Array(chapterParagraphs.enumerated()), id: \.offset) { _, paragraph in
+                    Text(paragraph)
+                        .font(.system(size: fontSizeValue))
+                        .lineSpacing(lineSpacingValue)
+                        .foregroundColor(theme.fg)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, marginValue)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                showToolbar.toggle()
+                            }
                         }
-                    }
+                }
 
                 HStack(spacing: 12) {
                     if chapterIndex > 0 {
@@ -303,6 +444,7 @@ struct ReaderView: View {
                 .padding(.horizontal, marginValue)
                 .padding(.bottom, showToolbar ? 96 : 40)
             }
+            .padding(.top, showToolbar ? 64 : 24)
         }
         .id("scroll-\(chapterIndex)")
     }
@@ -354,7 +496,7 @@ struct ReaderView: View {
 
     private func pageContent(size: CGSize) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(pageText)
+            Text(displayPageText)
                 .font(.system(size: fontSizeValue))
                 .lineSpacing(lineSpacingValue)
                 .foregroundColor(theme.fg)
@@ -467,6 +609,7 @@ struct ReaderView: View {
         if ranges.indices.contains(index) {
             currentOffset = ranges[index].lowerBound
         }
+        refreshPageText()
     }
 
     private func goNextPage() {
@@ -477,6 +620,7 @@ struct ReaderView: View {
         if pageIndex + 1 < pageRanges.count {
             pageIndex += 1
             currentOffset = pageRanges[pageIndex].lowerBound
+            refreshPageText()
             store.updateProgress(bookID: book.id, charOffset: currentOffset)
         } else if chapterIndex + 1 < chapters.count {
             gotoChapter(chapterIndex + 1, offset: nil)
@@ -493,12 +637,14 @@ struct ReaderView: View {
         if pageIndex > 0 {
             pageIndex -= 1
             currentOffset = pageRanges[pageIndex].lowerBound
+            refreshPageText()
             store.updateProgress(bookID: book.id, charOffset: currentOffset)
         } else if chapterIndex > 0 {
             gotoChapter(chapterIndex - 1, offset: nil)
             if !pageRanges.isEmpty {
                 pageIndex = pageRanges.count - 1
                 currentOffset = pageRanges[pageIndex].lowerBound
+                refreshPageText()
                 store.updateProgress(bookID: book.id, charOffset: currentOffset)
             }
         }
@@ -800,8 +946,17 @@ struct ReaderView: View {
         speechBase = start
         // 朗讀目前位置往後最多 30000 字（跨章連播，避免整本書一次塞爆 utterance 佇列）
         let speakEnd = min(chars.count, start + 30000)
-        let text = String(chars[start..<speakEnd])
-        speech.speak(text: text, from: 0, rate: Float(settings.speechRate))
+        let rawText = String(chars[start..<speakEnd])
+        let convert = settings.convertTraditional
+        let rate = Float(settings.speechRate)
+        let token = loadToken
+        DispatchQueue.global(qos: .userInitiated).async {
+            let text = convert ? ChineseConvert.toTraditional(rawText) : rawText
+            DispatchQueue.main.async {
+                guard self.loadToken == token else { return }
+                self.speech.speak(text: text, from: 0, rate: rate)
+            }
+        }
         DiagLog.log("ReaderView 聽書開始：offset \(start)，長度 \(speakEnd - start)")
     }
 
@@ -994,50 +1149,63 @@ struct ReaderView: View {
     private func runSearch(_ raw: String) {
         let keyword = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         searchRan = true
-        guard !keyword.isEmpty else {
+        guard !keyword.isEmpty, !chars.isEmpty else {
             searchResults = []
             return
         }
-        let needle = Array(keyword)
-        guard !needle.isEmpty, !chars.isEmpty else {
-            searchResults = []
-            return
-        }
-
-        let total = chars.count
-        let length = needle.count
-        var results: [ReaderSearchHit] = []
-        results.reserveCapacity(32)
-
-        var cursor = 0
-        while cursor <= total - length && results.count < 200 {
-            if chars[cursor] == needle[0] {
-                var matched = true
-                var k = 1
-                while k < length {
-                    if chars[cursor + k] != needle[k] {
-                        matched = false
-                        break
+        let snapshot = chars
+        let chapterStarts = chapters.map { $0.start }
+        let token = loadToken
+        // 全文搜尋背景執行；原文未轉換，關鍵字同時試繁體與簡體形
+        DispatchQueue.global(qos: .userInitiated).async {
+            var needles: [[Character]] = [Array(keyword)]
+            let simplified = ChineseConvert.toSimplified(keyword)
+            if simplified != keyword { needles.append(Array(simplified)) }
+            let total = snapshot.count
+            var found: [Int: ReaderSearchHit] = [:]
+            for needle in needles {
+                let length = needle.count
+                guard length > 0, total >= length else { continue }
+                var cursor = 0
+                while cursor <= total - length && found.count < 200 {
+                    if snapshot[cursor] == needle[0] {
+                        var matched = true
+                        var k = 1
+                        while k < length {
+                            if snapshot[cursor + k] != needle[k] {
+                                matched = false
+                                break
+                            }
+                            k += 1
+                        }
+                        if matched {
+                            if found[cursor] == nil {
+                                let low = max(0, cursor - 18)
+                                let high = min(total, cursor + length + 18)
+                                var snippet = String(snapshot[low..<high])
+                                snippet = snippet.replacingOccurrences(of: "\n", with: " ")
+                                var chapterIndex = 0
+                                for (i, startAt) in chapterStarts.enumerated() where startAt <= cursor {
+                                    chapterIndex = i
+                                }
+                                found[cursor] = ReaderSearchHit(id: cursor,
+                                                                 offset: cursor,
+                                                                 chapterIndex: chapterIndex,
+                                                                 snippet: snippet)
+                            }
+                            cursor += length
+                            continue
+                        }
                     }
-                    k += 1
-                }
-                if matched {
-                    let low = max(0, cursor - 18)
-                    let high = min(total, cursor + length + 18)
-                    var snippet = String(chars[low..<high])
-                    snippet = snippet.replacingOccurrences(of: "\n", with: " ")
-                    results.append(ReaderSearchHit(id: cursor,
-                                                   offset: cursor,
-                                                   chapterIndex: chapterIndexForOffset(cursor),
-                                                   snippet: snippet))
-                    cursor += length
-                    continue
+                    cursor += 1
                 }
             }
-            cursor += 1
+            let results = found.values.sorted { $0.offset < $1.offset }
+            DispatchQueue.main.async {
+                guard self.loadToken == token else { return }
+                self.searchResults = results
+                DiagLog.log("ReaderView 搜尋「\(keyword)」共 \(results.count) 筆")
+            }
         }
-
-        searchResults = results
-        DiagLog.log("ReaderView 搜尋「\(keyword)」共 \(results.count) 筆")
     }
 }

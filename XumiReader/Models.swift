@@ -96,6 +96,7 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var extraFolders: [String]
 
     private var textCache: [UUID: String] = [:]
+    private let textCacheLock = NSLock()
     private var lastSaveDate: Date = .distantPast
     private var lastSavedData: Data?
     private var pendingSaveWorkItem: DispatchWorkItem?
@@ -273,7 +274,7 @@ final class LibraryStore: ObservableObject {
             }
             return
         }
-        textCache[prepared.book.id] = prepared.text
+        textCacheLock.lock(); textCache[prepared.book.id] = prepared.text; textCacheLock.unlock()
         books.append(prepared.book)
         DiagLog.log("[Import] commit 完成：\(prepared.book.title)，書架共 \(books.count) 本")
     }
@@ -315,7 +316,7 @@ final class LibraryStore: ObservableObject {
             }
         }
 
-        textCache.removeValue(forKey: book.id)
+        textCacheLock.lock(); textCache.removeValue(forKey: book.id); textCacheLock.unlock()
 
         if let index = books.firstIndex(where: { $0.id == book.id }) {
             books.remove(at: index)
@@ -397,8 +398,12 @@ final class LibraryStore: ObservableObject {
         saveNow()
     }
 
+    /// 背景執行緒安全（textCache 有鎖保護）
     func text(for book: Book) -> String? {
-        if let cached = textCache[book.id] {
+        textCacheLock.lock()
+        let cached = textCache[book.id]
+        textCacheLock.unlock()
+        if let cached = cached {
             return cached
         }
 
@@ -411,7 +416,7 @@ final class LibraryStore: ObservableObject {
 
         do {
             let content = try String(contentsOf: url, encoding: .utf8)
-            textCache[book.id] = content
+            textCacheLock.lock(); textCache[book.id] = content; textCacheLock.unlock()
             return content
         } catch {
             DiagLog.log("讀取書本內容失敗：\(book.fileName)，原因：\(error.localizedDescription)")
