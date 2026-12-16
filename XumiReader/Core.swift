@@ -164,22 +164,44 @@ enum ChapterSplitter {
     // 嚴格結果 <3 章時寬鬆補掃：行首 10 字內（前綴須以括號/分隔符結尾，如《書名》第一章）
     // 出現第X章/Chapter X 模式、整行 <=60、排除問句與引號開頭對話行，較多才採用。
 
-    private static let num = "[0-9０-９]+|[零一二三四五六七八九十百千萬万两兩]+"
+    private static let num = "[0-9０-９]+|[零〇○一二三四五六七八九十百千萬万两兩壹貳贰參叁肆伍陸陆柒捌玖拾佰仟廿卅卌壱弐]+"
     private static let deco = "[\\s　★☆◆◇■□●○※§¶#\\*=\\-—·~～]*"
-    private static let openBracket = "[【〔\\[《〈「『\\(（]"
-    private static let closeBracket = "[】〕\\]》〉」』\\)）]"
+    private static let openBracket = "[【〔\\[《〈「『\\(（\\u{3016}]"
+    private static let closeBracket = "[】〕\\]》〉」』\\)）\\u{3017}]"
     private static let engNum = "(?i:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)"
 
+    private static let roman = "(?i:X{0,3}(?:IX|IV|V?I{0,3})|L?X{0,3}(?:IX|IV|V?I{0,3}))"
+    private static let keyword = "楔子|序章|序言|前言|引子|序幕|尾聲|尾声|後記|后记|終章|终章|終幕|终幕|終曲|终曲|尾章|尾篇"
+        + "|最終章|最终章|最終回|最终回|最終話|最终话|完結篇|完结篇|大結局|大结局"
+        + "|間章|间章|幕間|幕间|特別篇|特别篇|特典|附篇|補遺|补遗|附錄|附录"
+        + "|前篇|後篇|后篇|前編|前编|後編|后编|上篇|下篇|上部|下部"
+        + "|全書完|全书完|全文完|正文完|完結撒花|完结撒花"
+        + "|作者有話要說|作者有话要说|上架感言|完本感言|請假條|请假条"
+        + "|內容簡介|内容简介|簡介|简介"
+        + "|プロローグ|エピローグ|まえがき|あとがき|前書き|後書き|閑話|外伝|後日談|最終話|最終章"
+        + "|프롤로그|에필로그|외전|번외|막간|서장|종장"
+
     private static var core: String {
-        "(?:第(?:" + num + ")[章節节回卷部篇集話话幕]"
+        "(?:第\\s*(?:" + num + ")(?:\\s*[.．\\-]\\s*[0-9０-９]+)?\\s*[章節节回卷部篇集話话幕折齣案季冊册]"
+            + "|第\\s*(?:" + num + ")\\s*(?:單元|单元|樂章|乐章|篇章|章節|章节)"
+            + "|章(?:" + num + ")(?=$|" + closeBracket + "|[\\s　：:、\\.—·])"
             + "|(?:上|中|下)卷|卷(?:" + num + ")"
-            + "|(?i:chapter|part|episode)[\\s\\.．:：\\-—]*(?:[0-9０-９]+|" + engNum + ")"
-            + "|(?:楔子|序章|序言|前言|引子|尾聲|尾声|後記|后记|番外|終章|终章|大結局|大结局|內容簡介|内容简介|簡介|简介)"
-            + "(?=$|" + closeBracket + "|[\\s　：:、\\.\\-—·]))"
+            + "|(?:番外|外傳|外传)(?:篇|編|编)?(?:之?(?:" + num + "))?(?:之(?:" + num + "))?"
+            + "(?=$|" + closeBracket + "|[\\s　：:、\\.—·（(])"
+            + "|(?:その|其の)(?:" + num + ")(?=$|" + closeBracket + "|[\\s　：:、\\.—·])"
+            + "|제\\s*[0-9０-９]+\\s*화|[0-9０-９]+\\s*화(?=$|" + closeBracket + "|[\\s　：:、\\.—·])"
+            + "|(?i:chapter|part|episode|book|volume|vol\\.?|arc|ch\\.?)[\\s\\.．:：\\-—]*(?:[0-9０-９]+(?:\\s*[.．\\-]\\s*[0-9０-９]+)?|" + engNum + "|" + roman + ")(?=$|[\\s　：:、\\.—·\\-])"
+            + "|(?i:prologue|epilogue|interlude|afterword|side story|omake|author'?s note|a/n)"
+            + "(?=$|" + closeBracket + "|[\\s　：:、\\.—·\\-0-9])"
+            + "|(?:" + keyword + ")(?=$|" + closeBracket + "|[\\s　：:、\\.—·]))"
     }
 
+    // 站點欄位前綴（正文/VIP/付費/加更…）與序號前綴（001 第一章），後面必須接強核心
+    private static let labelPrefix = "(?:(?:【|\\[|\\(|（)?(?:正文卷|正文|作品相關|作品相关|(?i:vip)(?:章節|章节|卷)?|付費章節|付费章节|免費章節|免费章节|加更|補更|补更)(?:】|\\]|\\)|）)?[\\s　：:_—·\\-]*)?"
+    private static let seqPrefix = "(?:[0-9０-９]{1,6}[\\s　、\\.．]+(?=第))?"
+
     private static let strictRegex: NSRegularExpression? = {
-        let pattern = "^" + deco + "(?:" + openBracket + "\\s*)?" + core
+        let pattern = "^" + deco + labelPrefix + seqPrefix + "(?:" + openBracket + "\\s*)?" + core
             + "(?:\\s*" + closeBracket + ")?(?:[\\s　：:、\\.\\-—·]*.*)?$"
         return try? NSRegularExpression(pattern: pattern)
     }()
@@ -190,10 +212,20 @@ enum ChapterSplitter {
         return try? NSRegularExpression(pattern: pattern)
     }()
 
+    private static let numTitleRegex: NSRegularExpression? = {
+        let pattern = "^" + deco + "(?:#|§)?\\s*([0-9０-９]{2,4})[\\s　\\.．_—\\-]+(\\S.*)$"
+        return try? NSRegularExpression(pattern: pattern)
+    }()
+
+    private static let hierRegex: NSRegularExpression? = {
+        let pattern = "^" + deco + "([0-9０-９]{1,3})[\\.\\-]([0-9０-９]{1,3})(?:[\\.\\-]([0-9０-９]{1,3}))?(?:[\\s　：:]+(\\S.*))?$"
+        return try? NSRegularExpression(pattern: pattern)
+    }()
+
     private static let looseRegex: NSRegularExpression? = {
         let pattern = "^(?:" + deco + "|.{1,10}?(?:" + closeBracket + "|[\\s　：:、\\-—·]))\\s*"
-            + "(?:第(?:" + num + ")[章節节回卷部篇集話话幕]"
-            + "|(?i:chapter|episode)[\\s\\.．]*(?:[0-9０-９]+|" + engNum + "))"
+            + "(?:第(?:" + num + ")[章節节回卷部篇集話话幕折齣案季冊册]"
+            + "|(?i:chapter|episode|book|volume)[\\s\\.．]*(?:[0-9０-９]+|" + engNum + "|" + roman + "))"
         return try? NSRegularExpression(pattern: pattern)
     }()
 
@@ -217,19 +249,31 @@ enum ChapterSplitter {
             offset += raw.count + 1
         }
 
-        // 純數字小節兩階段：先收集，>=3 且大致遞增才啟用
-        var numeric: [(line: Int, value: Int)] = []
-        for (i, t) in lines.enumerated() where !t.isEmpty && t.count <= 12 {
-            if let v = numericValue(t) { numeric.append((i, v)) }
+        // 序號小節兩階段（純數字 1. / 序號+標題 0001 重生 / 層級 1-1 初遇）：
+        // 全書 >=3 個、大致遞增、且候選間隔夠大（擋正文條列）才啟用
+        var numeric: [(line: Int, value: Int, title: String?)] = []
+        for (i, t) in lines.enumerated() where !t.isEmpty && t.count <= 40 {
+            if t.count <= 12, let v = numericValue(t) {
+                numeric.append((i, v, nil))
+            } else if let v = hierValue(t) {
+                numeric.append((i, v, t))
+            } else if let v = numTitleValue(t) {
+                numeric.append((i, v, t))
+            }
         }
-        var numericTitles: [Int: Int] = [:]
+        var numericTitles: [Int: String] = [:]
         if numeric.count >= 3 {
             var increasing = 0
-            for k in 1..<numeric.count where numeric[k].value > numeric[k - 1].value {
-                increasing += 1
+            var bigGaps = 0
+            for k in 1..<numeric.count {
+                if numeric[k].value > numeric[k - 1].value { increasing += 1 }
+                if numeric[k].line - numeric[k - 1].line >= 4 { bigGaps += 1 }
             }
-            if Double(increasing) >= max(1.0, Double(numeric.count - 1) * 0.6) {
-                for item in numeric { numericTitles[item.line] = item.value }
+            let need = max(1.0, Double(numeric.count - 1) * 0.6)
+            if Double(increasing) >= need && Double(bigGaps) >= need {
+                for item in numeric {
+                    numericTitles[item.line] = item.title.map(cleanTitle) ?? "第 \(item.value) 節"
+                }
             }
         }
 
@@ -238,8 +282,8 @@ enum ChapterSplitter {
             for (i, t) in lines.enumerated() {
                 if isStrictTitle(t) {
                     result.append((cleanTitle(t), offsets[i]))
-                } else if let v = numericTitles[i] {
-                    result.append(("第 \(v) 節", offsets[i]))
+                } else if let title = numericTitles[i] {
+                    result.append((title, offsets[i]))
                 } else if loose && isLooseTitle(t) {
                     result.append((cleanTitle(t), offsets[i]))
                 }
@@ -277,7 +321,47 @@ enum ChapterSplitter {
 
     private static func isStrictTitle(_ s: String) -> Bool {
         guard !s.isEmpty, s.count <= 60 else { return false }
-        return fullMatch(strictRegex, s)
+        guard fullMatch(strictRegex, s) else { return false }
+        // 英文核心開頭且像完整句子（Book 1 is on the table.）不算標題
+        let lower = s.lowercased()
+        let engHeads = ["chapter", "book", "volume", "vol", "arc", "part", "episode",
+                        "prologue", "epilogue", "interlude"]
+        if engHeads.contains(where: { lower.hasPrefix($0) }),
+           s.hasSuffix("."), s.split(separator: " ").count >= 4 {
+            return false
+        }
+        return true
+    }
+
+    private static func digitsValue(_ s: String) -> Int? {
+        let digits = s.map { ch -> Character in
+            if let v = ch.unicodeScalars.first?.value, (0xFF10...0xFF19).contains(v) {
+                return Character(UnicodeScalar(v - 0xFF10 + 0x30)!)
+            }
+            return ch
+        }
+        return Int(String(digits))
+    }
+
+    private static func groupValue(_ re: NSRegularExpression?, _ s: String, _ group: Int) -> Int? {
+        guard let re = re else { return nil }
+        let range = NSRange(s.startIndex..<s.endIndex, in: s)
+        guard let m = re.firstMatch(in: s, options: [], range: range),
+              m.range == range, m.numberOfRanges > group,
+              let r = Range(m.range(at: group), in: s) else { return nil }
+        return digitsValue(String(s[r]))
+    }
+
+    private static func numTitleValue(_ s: String) -> Int? {
+        if let last = s.last, "。！？!?".contains(last) { return nil }
+        return groupValue(numTitleRegex, s, 1)
+    }
+
+    private static func hierValue(_ s: String) -> Int? {
+        guard let major = groupValue(hierRegex, s, 1),
+              let minor = groupValue(hierRegex, s, 2) else { return nil }
+        let patch = groupValue(hierRegex, s, 3) ?? 0
+        return major * 1_000_000 + minor * 1_000 + patch
     }
 
     private static func isLooseTitle(_ s: String) -> Bool {
