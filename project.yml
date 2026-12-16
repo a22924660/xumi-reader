@@ -48,8 +48,8 @@ targets:
         PRODUCT_NAME: XumiReader
         INFOPLIST_FILE: XumiReader/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        MARKETING_VERSION: '1.2.3'
-        CURRENT_PROJECT_VERSION: '8'
+        MARKETING_VERSION: '1.3.0'
+        CURRENT_PROJECT_VERSION: '9'
         SWIFT_VERSION: '5.0'
         TARGETED_DEVICE_FAMILY: 1,2
         CODE_SIGNING_ALLOWED: 'NO'

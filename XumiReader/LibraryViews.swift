@@ -33,6 +33,16 @@ private enum LibraryPageMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private enum LibraryPageEffect: String, CaseIterable, Identifiable {
+    case curl = "仿真翻頁"
+    case slide = "滑動"
+    case cover = "覆蓋"
+    case fade = "淡入淡出"
+    case none = "無特效"
+
+    var id: String { rawValue }
+}
+
 // MARK: - Alert 狀態（單一來源，避免多個 alert 互撞）
 
 private enum LibraryAlert: Identifiable {
@@ -957,6 +967,12 @@ struct SettingsView: View {
                     }
                 }
                 .pickerStyle(.segmented)
+
+                Picker("翻頁特效", selection: $settings.pageEffect) {
+                    ForEach(LibraryPageEffect.allCases) { effect in
+                        Text(effect.rawValue).tag(effect.rawValue)
+                    }
+                }
 
                 Toggle("簡體轉繁體", isOn: $settings.convertTraditional)
             } header: {

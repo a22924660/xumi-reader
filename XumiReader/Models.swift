@@ -702,6 +702,13 @@ final class SettingsStore: ObservableObject {
         }
     }
 
+    /// 翻頁特效：仿真翻頁 / 滑動 / 覆蓋 / 淡入淡出 / 無特效
+    @Published var pageEffect: String {
+        didSet {
+            defaults.set(pageEffect, forKey: Keys.pageEffect)
+        }
+    }
+
     @Published var speechRate: Double {
         didSet {
             defaults.set(speechRate, forKey: Keys.speechRate)
@@ -718,6 +725,7 @@ final class SettingsStore: ObservableObject {
         static let convertTraditional = "settings.convertTraditional"
         static let sortName = "settings.sortName"
         static let pageMode = "settings.pageMode"
+        static let pageEffect = "settings.pageEffect"
         static let speechRate = "settings.speechRate"
     }
 
@@ -732,6 +740,7 @@ final class SettingsStore: ObservableObject {
         self.convertTraditional = defaults.object(forKey: Keys.convertTraditional) as? Bool ?? true
         self.sortName = defaults.string(forKey: Keys.sortName) ?? "最近閱讀"
         self.pageMode = defaults.string(forKey: Keys.pageMode) ?? "捲動"
+        self.pageEffect = defaults.string(forKey: Keys.pageEffect) ?? "仿真翻頁"
         self.speechRate = defaults.object(forKey: Keys.speechRate) as? Double ?? 0.5
     }
 

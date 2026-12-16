@@ -1,5 +1,6 @@
 import SwiftUI
 import Foundation
+import UIKit
 
 private struct ReaderSearchHit: Identifiable {
     let id: Int
@@ -56,6 +57,11 @@ struct ReaderView: View {
     @State private var restoreChapterIndex: Int?
     @State private var isRestoringScroll = false
     @State private var lastProgressSave = Date.distantPast
+    // 翻頁特效狀態
+    @State private var pageForward = true
+    @State private var pageLayerZ: Double = 1
+    @State private var isPageTurning = false
+    @State private var pageNudge: CGFloat = 0
 
     // MARK: - 衍生資料
 
@@ -610,7 +616,75 @@ struct ReaderView: View {
         }
     }
 
+    private var pageIdentity: String {
+        let start = pageRanges.indices.contains(pageIndex) ? pageRanges[pageIndex].lowerBound : currentOffset
+        return "\(chapterIndex)-\(pageIndex)-\(start)"
+    }
+
+    private var pageEffectDuration: Double {
+        switch settings.pageEffect {
+        case "無特效": return 0.02
+        case "淡入淡出": return 0.28
+        default: return 0.45
+        }
+    }
+
     private func pageContent(size: CGSize) -> some View {
+        ZStack {
+            pageBody(size: size)
+                .id(pageIdentity)
+                .transition(.pageTurn(effect: settings.pageEffect, forward: pageForward))
+                .zIndex(pageLayerZ)
+            tapZones(size: size)
+                .zIndex(10000)
+        }
+        .offset(x: pageNudge)
+        .simultaneousGesture(pageSwipeGesture)
+    }
+
+    private var pageSwipeGesture: some Gesture {
+        DragGesture(minimumDistance: 24)
+            .onEnded { value in
+                let dx = value.translation.width
+                let dy = value.translation.height
+                guard abs(dx) > 56, abs(dx) > abs(dy) * 1.4 else { return }
+                turnPage(forward: dx < 0)
+            }
+    }
+
+    /// 翻頁入口：方向與層次先寫入同一更新週期，再 withAnimation 換頁
+    private func turnPage(forward: Bool) {
+        guard !isPageTurning else { return }
+        let canGo = forward
+            ? (pageIndex + 1 < pageRanges.count || chapterIndex + 1 < chapters.count)
+            : (pageIndex > 0 || chapterIndex > 0)
+        guard canGo else {
+            // 首頁/末頁邊界回饋：輕震 + 回彈，不動頁碼
+            UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+            DiagLog.log(forward ? "ReaderView 已到書末" : "ReaderView 已到書首")
+            withAnimation(.spring(response: 0.16, dampingFraction: 0.55)) {
+                pageNudge = forward ? -14 : 14
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.13) {
+                withAnimation(.spring(response: 0.25, dampingFraction: 0.75)) {
+                    pageNudge = 0
+                }
+            }
+            return
+        }
+        isPageTurning = true
+        pageForward = forward
+        // 只有「仿真翻頁 + 下一頁」舊頁在上（翻走露出新頁），其餘新頁在上
+        pageLayerZ += (settings.pageEffect == "仿真翻頁" && forward) ? -1 : 1
+        withAnimation(.easeInOut(duration: pageEffectDuration)) {
+            if forward { goNextPage() } else { goPrevPage() }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + pageEffectDuration + 0.02) {
+            isPageTurning = false
+        }
+    }
+
+    private func pageBody(size: CGSize) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(displayPageText)
                 .font(.system(size: fontSizeValue))
@@ -635,8 +709,9 @@ struct ReaderView: View {
             .padding(.horizontal, marginValue)
             .padding(.bottom, showToolbar ? 84 : 16)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(theme.bg)
         .contentShape(Rectangle())
-        .overlay(tapZones(size: size))
     }
 
     private func tapZones(size: CGSize) -> some View {
@@ -644,7 +719,7 @@ struct ReaderView: View {
             Color.clear
                 .frame(width: max(1, size.width / 3))
                 .contentShape(Rectangle())
-                .onTapGesture { goPrevPage() }
+                .onTapGesture { turnPage(forward: false) }
 
             Color.clear
                 .contentShape(Rectangle())
@@ -660,7 +735,7 @@ struct ReaderView: View {
             Color.clear
                 .frame(width: max(1, size.width / 3))
                 .contentShape(Rectangle())
-                .onTapGesture { goNextPage() }
+                .onTapGesture { turnPage(forward: true) }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -986,6 +1061,15 @@ struct ReaderView: View {
 
                     Spacer(minLength: 0)
 
+                    Button { cyclePageEffect() } label: {
+                        Label(settings.pageEffect, systemImage: "rectangle.on.rectangle")
+                            .font(.system(size: 14))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .foregroundColor(theme.fg)
+                    }
+                    .buttonStyle(.plain)
+
                     Button { togglePageMode() } label: {
                         Label(settings.pageMode, systemImage: "book")
                             .font(.system(size: 14))
@@ -997,6 +1081,15 @@ struct ReaderView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 10) {
+                    Button { cyclePageEffect() } label: {
+                        Label("翻頁特效：\(settings.pageEffect)", systemImage: "rectangle.on.rectangle")
+                            .font(.system(size: 14))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .foregroundColor(theme.fg)
+                    }
+                    .buttonStyle(.plain)
+
                     Button { cycleTheme() } label: {
                         Label("主題：\(theme.name)", systemImage: "paintpalette")
                             .font(.system(size: 14))
@@ -1039,6 +1132,12 @@ struct ReaderView: View {
         let names = themeCycle
         let index = names.firstIndex(of: settings.themeName) ?? -1
         settings.themeName = names[(index + 1) % names.count]
+    }
+
+    private func cyclePageEffect() {
+        let effects = ["仿真翻頁", "滑動", "覆蓋", "淡入淡出", "無特效"]
+        let index = effects.firstIndex(of: settings.pageEffect) ?? -1
+        settings.pageEffect = effects[(index + 1) % effects.count]
     }
 
     private func togglePageMode() {
@@ -1333,6 +1432,91 @@ struct ReaderView: View {
                 self.searchResults = results
                 DiagLog.log("ReaderView 搜尋「\(keyword)」共 \(results.count) 筆")
             }
+        }
+    }
+}
+
+
+// MARK: - 翻頁特效
+
+/// 仿真翻頁：繞書脊（左緣）3D 旋轉 + 陰影漸層模擬紙張抬起
+private struct PageCurlModifier: ViewModifier, Animatable {
+    var angle: Double
+    var shade: Double
+
+    var animatableData: AnimatablePair<Double, Double> {
+        get { AnimatablePair(angle, shade) }
+        set { angle = newValue.first; shade = newValue.second }
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .overlay(
+                LinearGradient(
+                    colors: [
+                        Color.black.opacity(shade * 0.55),
+                        Color.black.opacity(shade * 0.15),
+                        Color.clear
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .allowsHitTesting(false)
+            )
+            .rotation3DEffect(
+                .degrees(angle),
+                axis: (x: 0, y: 1, z: 0),
+                anchor: .leading,
+                anchorZ: 0,
+                perspective: 0.6
+            )
+    }
+}
+
+/// 讓被移除的舊頁留在原位直到動畫結束（覆蓋 / 上一頁翻入用）
+private struct PageHoldModifier: ViewModifier, Animatable {
+    var progress: CGFloat = 0
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        content.opacity(progress >= 0.999 ? 0 : 1)
+    }
+}
+
+private extension AnyTransition {
+    static func pageTurn(effect: String, forward: Bool) -> AnyTransition {
+        let inEdge: Edge = forward ? .trailing : .leading
+        let outEdge: Edge = forward ? .leading : .trailing
+        switch effect {
+        case "無特效":
+            return .identity
+        case "淡入淡出":
+            return .asymmetric(insertion: .opacity, removal: .opacity)
+        case "滑動":
+            return .asymmetric(insertion: .move(edge: inEdge),
+                               removal: .move(edge: outEdge))
+        case "覆蓋":
+            return .asymmetric(
+                insertion: .move(edge: inEdge),
+                removal: .modifier(active: PageHoldModifier(progress: 1),
+                                   identity: PageHoldModifier(progress: 0))
+            )
+        default: // 仿真翻頁
+            let flip = AnyTransition.modifier(
+                active: PageCurlModifier(angle: -90, shade: 0.85),
+                identity: PageCurlModifier(angle: 0, shade: 0)
+            )
+            let hold = AnyTransition.modifier(
+                active: PageHoldModifier(progress: 1),
+                identity: PageHoldModifier(progress: 0)
+            )
+            return forward
+                ? .asymmetric(insertion: .identity, removal: flip)
+                : .asymmetric(insertion: flip, removal: hold)
         }
     }
 }
